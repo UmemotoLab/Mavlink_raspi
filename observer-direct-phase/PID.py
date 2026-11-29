@@ -214,12 +214,12 @@ params_to_set = {
     #   なお RLL=0.04 / PIT=0.05 の非対称は意図したものではなく現状は未解決の課題として残る。
     # ATC_RAT_RLL_Dを0.004にすると振動
     # 'ATC_RAT_RLL_P': (0.04, 'AP_Float', 'Roll P'),
-    'ATC_RAT_RLL_P': (0.08, 'AP_Float', 'Roll P'),
+    'ATC_RAT_RLL_P': (0.12, 'AP_Float', 'Roll P'),
     'ATC_RAT_RLL_I': (0.07, 'AP_Float', 'Roll I'),
     'ATC_RAT_RLL_D': (0.003, 'AP_Float', 'Roll D'),
     # 'ATC_RAT_RLL_D': (0.0012, 'AP_Float', 'Roll D'),
     # 'ATC_RAT_PIT_P': (0.05, 'AP_Float', 'Pitch P'),
-    'ATC_RAT_PIT_P': (0.11, 'AP_Float', 'Pitch P'),
+    'ATC_RAT_PIT_P': (0.15, 'AP_Float', 'Pitch P'),
     'ATC_RAT_PIT_I': (0.05, 'AP_Float', 'Pitch I'),
     'ATC_RAT_PIT_D': (0.003, 'AP_Float', 'Pitch D'),
     # 'ATC_RAT_PIT_D': (0.0012, 'AP_Float', 'Pitch D'),
