@@ -201,7 +201,7 @@ params_to_set = {
     # --- 以下 2 値（PSC_NE_POS_P=4.0 / PSC_NE_VEL_P=4.0）の組み合わせで Loiter 安定を実機確認済み。
     #     PSC_NE_VEL_I/D は変更せず現状維持で安定している。
     'PSC_NE_POS_P': (4.0, 'AP_Float', '水平位置制御P（旧PSC_POSXY_P / 安定版775a238の値）'),
-    'PSC_NE_VEL_P': (4.0, 'AP_Float', '水平速度制御P（旧PSC_VELXY_P / 6.0から低減、Loiter安定確認済み）'),
+    'PSC_NE_VEL_P': (5.0, 'AP_Float', '水平速度制御P（旧PSC_VELXY_P / 6.0から低減、Loiter安定確認済み）'),
     'PSC_NE_VEL_I': (2.5, 'AP_Float', '水平速度制御I（旧PSC_VELXY_I）'),
     'PSC_NE_VEL_D': (1.0, 'AP_Float', '水平速度制御D（旧PSC_VELXY_D）'),
 
@@ -212,12 +212,17 @@ params_to_set = {
     #   代わりに水平速度ループ PSC_NE_VEL_P を 6.0 -> 4.0 に下げたところ Loiter が安定した。
     #   ピッチ (ATC_RAT_PIT_P=0.05) は当初から振動がなく変更していない。
     #   なお RLL=0.04 / PIT=0.05 の非対称は意図したものではなく現状は未解決の課題として残る。
-    'ATC_RAT_RLL_P': (0.04, 'AP_Float', 'Roll P'),
-    'ATC_RAT_RLL_I': (0.05, 'AP_Float', 'Roll I'),
-    'ATC_RAT_RLL_D': (0.0012, 'AP_Float', 'Roll D'),
-    'ATC_RAT_PIT_P': (0.05, 'AP_Float', 'Pitch P'),
-    'ATC_RAT_PIT_I': (0.05, 'AP_Float', 'Pitch I'),
-    'ATC_RAT_PIT_D': (0.0012, 'AP_Float', 'Pitch D'),
+    # ATC_RAT_RLL_Dを0.004にすると振動
+    # 'ATC_RAT_RLL_P': (0.04, 'AP_Float', 'Roll P'),
+    'ATC_RAT_RLL_P': (0.07, 'AP_Float', 'Roll P'),
+    'ATC_RAT_RLL_I': (0.07, 'AP_Float', 'Roll I'),
+    'ATC_RAT_RLL_D': (0.003, 'AP_Float', 'Roll D'),
+    # 'ATC_RAT_RLL_D': (0.0012, 'AP_Float', 'Roll D'),
+    # 'ATC_RAT_PIT_P': (0.05, 'AP_Float', 'Pitch P'),
+    'ATC_RAT_PIT_P': (0.07, 'AP_Float', 'Pitch P'),
+    'ATC_RAT_PIT_I': (0.07, 'AP_Float', 'Pitch I'),
+    'ATC_RAT_PIT_D': (0.003, 'AP_Float', 'Pitch D'),
+    # 'ATC_RAT_PIT_D': (0.0012, 'AP_Float', 'Pitch D'),
     'ATC_RAT_YAW_P': (0.2, 'AP_Float', 'Yaw P'),
     'ATC_RAT_YAW_I': (0.02, 'AP_Float', 'Yaw I'),
 
