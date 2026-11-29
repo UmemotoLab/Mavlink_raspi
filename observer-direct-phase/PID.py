@@ -200,7 +200,7 @@ params_to_set = {
     #   PSC_NE_POS_P=4.0 だけではロール方向のハンチングが残ったため、速度ループPも下げて解決。
     # --- 以下 2 値（PSC_NE_POS_P=4.0 / PSC_NE_VEL_P=4.0）の組み合わせで Loiter 安定を実機確認済み。
     #     PSC_NE_VEL_I/D は変更せず現状維持で安定している。
-    'PSC_NE_POS_P': (6.0, 'AP_Float', '水平位置制御P（旧PSC_POSXY_P / 安定版775a238の値）'),
+    'PSC_NE_POS_P': (4.0, 'AP_Float', '水平位置制御P（旧PSC_POSXY_P / 安定版775a238の値）'),
     'PSC_NE_VEL_P': (5.0, 'AP_Float', '水平速度制御P（旧PSC_VELXY_P / 6.0から低減、Loiter安定確認済み）'),
     'PSC_NE_VEL_I': (2.5, 'AP_Float', '水平速度制御I（旧PSC_VELXY_I）'),
     'PSC_NE_VEL_D': (1.0, 'AP_Float', '水平速度制御D（旧PSC_VELXY_D）'),
