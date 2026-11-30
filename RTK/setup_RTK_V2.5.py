@@ -207,13 +207,13 @@ params_to_set = {
     'LOIT_ANG_MAX': (10.0, 'AP_Float', 'Loiter最大角度 [deg]'),
 
     # === パイロット制御速度 ===
-    'PILOT_SPD_UP': (2.5, 'AP_Float', 'パイロット上昇速度 [m/s]（旧PILOT_SPEED_UP 250cm/s相当）'),
+    'PILOT_SPD_UP': (2., 'AP_Float', 'パイロット上昇速度 [m/s]（旧PILOT_SPEED_UP 250cm/s相当）'),
     'PILOT_SPD_DN': (1.5, 'AP_Float', 'パイロット下降速度 [m/s]（旧PILOT_SPEED_DN 150cm/s相当）'),
     'PILOT_ACC_Z': (2.5, 'AP_Float', 'パイロット垂直加速度 [m/s^2]（旧PILOT_ACCEL_Z 250cm/s^2相当）'),
 
     # === 垂直制御PID ===
     # 'PSC_D_POS_P': (1.0, 'AP_Float', '高度位置制御P（旧PSC_POSZ_P）'),
-    'PSC_D_POS_P': (1.5, 'AP_Float', '高度位置制御P（旧PSC_POSZ_P）'),
+    'PSC_D_POS_P': (1.0, 'AP_Float', '高度位置制御P（旧PSC_POSZ_P）'),
     'PSC_D_VEL_P': (4.0, 'AP_Float', '垂直速度制御P（旧PSC_VELZ_P）'),
     'PSC_D_VEL_I': (8.0, 'AP_Float', '垂直速度制御I（旧PSC_VELZ_I）'),
     'PSC_D_VEL_D': (0.04, 'AP_Float', '垂直速度制御D（旧PSC_VELZ_D）'),
