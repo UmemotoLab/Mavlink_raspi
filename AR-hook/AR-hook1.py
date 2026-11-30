@@ -149,6 +149,8 @@ pixhawk_attitude_time_s = float('nan')  # ATTITUDEを最後に受信したホス
 pixhawk_attitude_received = False
 current_yaw_deg = 180.0  # MAVLinkから取得する実時間ヨー角（度）
 data_records = []
+recording_lock = threading.Lock()
+recording_session = None
 origin = None
 io_lock = threading.Lock()
 initial_target_set = False
@@ -816,8 +818,9 @@ def motive_rigid_body_pose_udp_listener():
 
 # ───── キー入力処理 ─────
 def get_key():
-    if select.select([sys.stdin], [], [], 0):
-        return sys.stdin.read(1)
+    readable, _, _ = select.select([sys.stdin], [], [], 0)
+    if readable:
+        return os.read(sys.stdin.fileno(), 1).decode("ascii", errors="ignore")
     return None
 # ───── MAVLink接続と設定 ─────
 def input_with_timeout(prompt, timeout=5, default='1'):
@@ -2160,10 +2163,15 @@ def control_loop(m):
         print("キーボード制御モード（u/m/h/l:XY, w/z:Z, t:基準点）")
         print("※ ArUco追跡動作中は、マーカー検出により目標が自動更新されます")
         print("="*60)
+        print("CSV待機中 (r: 記録開始 / s: 停止して保存 / q: 終了)")
         while running:
             key, moved, echo = get_key(), False, None
             if key == 'q': running = False; break
-            elif key in 'umhlwzt':
+            elif key == 'r':
+                start_recording()
+            elif key == 's':
+                stop_recording()
+            elif key in ('u', 'm', 'h', 'l', 'w', 'z', 't'):
                 if key == 'u': target['x'] -= STEP; echo = "u South"
                 elif key == 'm': target['x'] += STEP; echo = "m North"
                 elif key == 'h': target['y'] += STEP; echo = "h East"
@@ -2185,9 +2193,40 @@ def control_loop(m):
 # カメラ座標変換ソースを記録するためのスレッドセーフ変数
 _coord_source_log = "N/A"
 
+def start_recording():
+    global recording_session
+    with recording_lock:
+        if recording_session is not None:
+            return
+        if data_records:
+            print("未保存のCSVがあります。sで保存を再試行してください。")
+            return
+        recording_session = object()
+    print("CSV記録を開始しました。sで停止して保存します。")
+
+
+def stop_recording():
+    global recording_session
+    with recording_lock:
+        was_recording = recording_session is not None
+        recording_session = None
+    if was_recording or data_records:
+        try:
+            save_csv()
+        except OSError as exc:
+            print(f"CSVの保存に失敗しました: {exc}")
+            return
+        data_records.clear()
+
+
 def record_data():
     global _coord_source_log
     while running:
+        with recording_lock:
+            session = recording_session
+        if session is None:
+            time.sleep(1 / AR_LOG_HZ)
+            continue
         with io_lock:
             gps = gps_now.copy()
             tgt = target.copy()  # 機上テスト等でも追跡値を確認できるよう、Guidedモード成否に関わらず常に目標値を記録します
@@ -2288,7 +2327,7 @@ def record_data():
                 )
             ]
             
-        data_records.append([
+        row = [
             time.time(), 
             gps['x'], gps['y'], gps['z'], 
             tgt['x'], tgt['y'], tgt['z'],
@@ -2328,15 +2367,18 @@ def record_data():
             *ar_pose_log_values,
             *ar_pose_no_offset_log_values,
             *ar_pose_pre_offset_log_values,
-        ])
+        ]
+        with recording_lock:
+            if recording_session is session:
+                data_records.append(row)
         time.sleep(1 / AR_LOG_HZ)
 def save_csv():
     if not data_records:
         print("⚠ 記録なし")
         return
-    now = datetime.datetime.now(pytz.timezone("Asia/Tokyo")).strftime("%Y%m%d_%H%M%S")
+    now = datetime.datetime.now(pytz.timezone("Asia/Tokyo")).strftime("%Y%m%d_%H%M%S_%f")
     path = CSV_DIR / f"{now}_1.csv"
-    with open(path, 'w', newline='') as f:
+    with open(path, 'x', newline='') as f:
         writer = csv.writer(f)
         writer.writerow([
             'Time_s', 
@@ -2533,8 +2575,7 @@ def main():
         # コントロールスレッドの終了待機
         if 'control_thread' in locals() and control_thread.is_alive():
             control_thread.join()
-        print("\n記録終了、CSV保存中...")
-        save_csv()
+        stop_recording()
         print("✓ プログラム終了")
 if __name__ == "__main__":
     main()
