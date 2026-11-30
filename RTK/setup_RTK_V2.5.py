@@ -213,10 +213,10 @@ params_to_set = {
 
     # === 垂直制御PID ===
     # 'PSC_D_POS_P': (1.0, 'AP_Float', '高度位置制御P（旧PSC_POSZ_P）'),
-    'PSC_D_POS_P': (1.0, 'AP_Float', '高度位置制御P（旧PSC_POSZ_P）'),
+    'PSC_D_POS_P': (1.5, 'AP_Float', '高度位置制御P（旧PSC_POSZ_P）'),
     'PSC_D_VEL_P': (4.0, 'AP_Float', '垂直速度制御P（旧PSC_VELZ_P）'),
     'PSC_D_VEL_I': (8.0, 'AP_Float', '垂直速度制御I（旧PSC_VELZ_I）'),
-    'PSC_D_VEL_D': (0.02, 'AP_Float', '垂直速度制御D（旧PSC_VELZ_D）'),
+    'PSC_D_VEL_D': (0.04, 'AP_Float', '垂直速度制御D（旧PSC_VELZ_D）'),
     'PSC_D_ACC_P': (0.03, 'AP_Float', '垂直加速度制御P（旧PSC_ACCZ_P 0.3から現ファームスケールに変更）'),
     'PSC_D_ACC_I': (0.1, 'AP_Float', '垂直加速度制御I（旧PSC_ACCZ_I 1.0から現ファームスケールに変更）'),
 
