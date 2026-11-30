@@ -1,62 +1,197 @@
 #!/usr/bin/env python3
-"""
-Motive→ArduPilot GPS送信ブリッジ（15Hz定期送信版）
-- UDPでMotiveデータを受信（50Hz）
-- ArduPilotへ15Hz（66.67ms間隔）で定期送信
-- ラズパイ5対応の高精度タイミング制御
+"""Forward Motive UDP data to ArduPilot as GPS_INPUT.
+
+Defaults to the Pixhawk 6C USB if02 interface at 115200 baud.
+Use --dry-run to inspect the configuration and --stop-bridge to
+temporarily stop mavlink-bridge when it owns the required port.
 """
 
+import argparse
+import atexit
 import os
+import signal
 import socket
 import struct
-import math
+import subprocess
+import sys
 import time
-import threading
 from datetime import datetime
+
 from pymavlink import mavutil
 
-# TELEM1 (ArduPilot SERIAL1_PROTOCOL=2, SERIAL1_BAUD=1000000) の接続先。
-# Raspberry Pi 5 + dtparam=uart0=on では /dev/ttyAMA0 が GPIO14(TXD0)/15(RXD0)。
-# 環境変数で上書きできる（例: ARHOOK_TELEM_DEVICE=/dev/ttyACM0）。
-TELEM_DEVICE = os.environ.get("ARHOOK_TELEM_DEVICE", "/dev/ttyAMA0")
-TELEM_BAUD = int(os.environ.get("ARHOOK_TELEM_BAUD", "1000000"))
-HEARTBEAT_TIMEOUT_SEC = float(os.environ.get("ARHOOK_HEARTBEAT_TIMEOUT", "10"))
+# ================================
+# 設定
+# ================================
+
+DEFAULT_DEVICE = "/dev/serial/by-id/usb-Holybro_Pixhawk6C_37002B000551333337383338-if02"
+DEFAULT_BAUD = 115200
+DEFAULT_UDP_HOST = "0.0.0.0"
+DEFAULT_UDP_PORT = 15769
+DEFAULT_RATE_HZ = 15.0
+
+GPS_EPOCH_UNIX = 315964800        # 1970-01-01 → 1980-01-06 の秒差
+GPS_LEAP_SECONDS = 18             # 現行の閏秒補正
+
+BRIDGE_SERVICE = "mavlink-bridge"
+_bridge_stopped = False
+
+# Motive UDP パケット（23 バイト固定長）
+MOTIVE_PACKET = struct.Struct("<BiiiHd")
+
+# GPS_INPUT の固定値（EKF/send_GPS3.py と同一）
+GPS_FIX_TYPE_3D = 3
+GPS_HDOP = 0.8
+GPS_VDOP = 1.0
+GPS_SPEED_ACCURACY = 0.1
+GPS_HORIZ_ACCURACY = 0.01
+GPS_VERT_ACCURACY = 0.01
+GPS_SATELLITES = 12
 
 
-def _optional_int_env(name):
-    """環境変数を任意の整数として読む（未設定・不正値は None）。"""
-    raw = os.environ.get(name, "").strip()
-    if raw == "":
-        return None
+# ================================
+# mavlink-bridge の停止 / 自動復帰
+# ================================
+
+def find_port_holders(dev):
+    """dev を開いているプロセスを /proc から列挙する（同一ユーザー権限で見える範囲）。"""
+    target = os.path.realpath(dev)
+    holders = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.path.realpath(os.path.join(fd_dir, fd)) != target:
+                    continue
+            except OSError:
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    cmd = f.read().replace(b"\x00", b" ").decode(errors="replace").strip()
+            except OSError:
+                cmd = "?"
+            holders.append((pid, cmd))
+            break
+    return holders
+
+
+def _sudo_systemctl(action):
+    """sudo systemctl <action> mavlink-bridge を実行（パスワード不要なら -n で先に試す）。"""
+    for cmd in (["sudo", "-n", "systemctl", action, BRIDGE_SERVICE],
+                ["sudo", "systemctl", action, BRIDGE_SERVICE]):
+        try:
+            result = subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL)
+        except FileNotFoundError:
+            print("  ⚠ systemctl が見つかりません（systemd 以外の環境？）")
+            return False
+        if result.returncode == 0:
+            return True
+    return False
+
+
+def _service_is_active():
+    """mavlink-bridge が active かどうか（sudo 不要）。"""
     try:
-        return int(raw)
-    except ValueError:
-        print(f"⚠ 環境変数 {name}={raw!r} は整数ではないため無視します")
+        result = subprocess.run(["systemctl", "is-active", "--quiet", BRIDGE_SERVICE],
+                                check=False, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return False
+    return result.returncode == 0
+
+
+def _on_terminate(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def restore_bridge():
+    """停止した mavlink-bridge を再起動する（atexit から呼ばれる）。"""
+    global _bridge_stopped
+    if not _bridge_stopped:
+        return
+    print(f"\n{BRIDGE_SERVICE} を再起動します...")
+    if _sudo_systemctl("start"):
+        print(f"  ✅ {BRIDGE_SERVICE} を再起動しました")
+    else:
+        print(f"  ❌ {BRIDGE_SERVICE} を再起動できませんでした。手動で実行してください: "
+              f"sudo systemctl start {BRIDGE_SERVICE}")
+    _bridge_stopped = False
+
+
+def stop_bridge_for_run(dev=None, wait_s=5.0):
+    """実行中だけ mavlink-bridge を停止し、終了時に自動復帰するよう登録する。
+
+    ポート競合の有無に関係なく停止する（実験ではブリッジの RTCM 注入 / GCS 中継も
+    止める必要があるため）。戻り値: True=続行可。
+    """
+    global _bridge_stopped
+    if not _service_is_active():
+        print(f"  {BRIDGE_SERVICE} は既に停止しています")
+    else:
+        print(f"  {BRIDGE_SERVICE} を停止します（終了時に自動再起動）")
+        if not _sudo_systemctl("stop"):
+            print(f"  ❌ {BRIDGE_SERVICE} を停止できませんでした"
+                  "（sudo 権限を確認するか --no-stop-bridge を検討）")
+            return False
+        _bridge_stopped = True
+        atexit.register(restore_bridge)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, _on_terminate)
+            except (ValueError, OSError):
+                pass
+
+    if dev and os.path.exists(dev):
+        t0 = time.time()
+        while time.time() - t0 < wait_s:
+            if not find_port_holders(dev):
+                print(f"  ✅ {dev} を解放しました")
+                return True
+            time.sleep(0.2)
+        print(f"  ⚠ {dev} がまだ解放されていません（このまま続行します）")
+    return True
+
+
+# ================================
+# データ変換（純粋関数）
+# ================================
+
+def decode_motive_packet(data):
+    """Motive の 23 バイトパケットを dict にする。短すぎる場合は None。"""
+    if len(data) < MOTIVE_PACKET.size:
         return None
+    rigid_body_id, lat_e7, lon_e7, alt_mm, yaw_cdeg, unix_time_sec = MOTIVE_PACKET.unpack(
+        data[:MOTIVE_PACKET.size])
+    return {
+        "rigid_body_id": rigid_body_id,
+        "lat_e7": lat_e7,
+        "lon_e7": lon_e7,
+        "alt_m": alt_mm / 1000.0,
+        "yaw_cdeg": yaw_cdeg,
+        "unix_time_sec": unix_time_sec,
+    }
 
 
-# 送信する剛体ID。未設定なら最後に受信したIDをそのまま送る（従来動作）。
-TARGET_RIGID_BODY_ID = _optional_int_env("ARHOOK_RIGID_BODY_ID")
+def unix_to_gps_week(unix_time_sec):
+    """Unix 時刻 → (GPS週, 週内ミリ秒)。EKF/send_GPS3.py と同じ換算。"""
+    gps_seconds = unix_time_sec - GPS_EPOCH_UNIX + GPS_LEAP_SECONDS
+    gps_week = int(gps_seconds // 604800)
+    gps_week_ms = int((gps_seconds % 604800) * 1000)
+    return gps_week, gps_week_ms
 
 
 # ArduPilot は GPS_INPUT の yaw=0 を「ヨー不明」として無視する
 # (AP_GPS_MAV.cpp: bool have_yaw = (packet.yaw != 0))。
-# そのため真北 0° は 36000 cdeg (=360°) として送る。受信側は
-# wrap_360(36000 * 0.01) = 0° とするので、意味は変わらない。
+# 真北 0° は 36000 cdeg (=360°) として送る（受信側の wrap_360 で 0°）。
 GPS_YAW_UNKNOWN_CDEG = 0
 GPS_YAW_NORTH_CDEG = 36000
 
 
 def encode_gps_input_yaw_cdeg(yaw_cdeg):
-    """GPS_INPUT の yaw を ArduPilot が「ヨーあり」と判定する値に変換する。
-
-    Args:
-        yaw_cdeg: Motive の NED ヨー [cdeg]。None はヨー不明。
-
-    Returns:
-        0〜35999 cdeg。ただし 0° は 36000 に置き換える（0 は不明扱いのため）。
-        yaw_cdeg が None のときだけ 0（ヨー不明）を返す。
-    """
+    """GPS_INPUT の yaw を ArduPilot が「ヨーあり」と判定する値に変換する。"""
     if yaw_cdeg is None:
         return GPS_YAW_UNKNOWN_CDEG
     wrapped = int(round(float(yaw_cdeg))) % 36000
@@ -65,382 +200,327 @@ def encode_gps_input_yaw_cdeg(yaw_cdeg):
     return wrapped
 
 
-class ArduPilotConnector:
-    def __init__(self):
-        """ArduPilot接続クラス"""
+# ================================
+# ArduPilot 接続
+# ================================
+
+class ArduPilotLink:
+    """GPS_INPUT を送るための MAVLink 接続。"""
+
+    def __init__(self, device=None, baud=DEFAULT_BAUD, url=None,
+                 heartbeat_timeout=15.0, gps_id=0):
+        self.device = device
+        self.baud = baud
+        self.url = url
+        self.heartbeat_timeout = heartbeat_timeout
+        self.gps_id = gps_id
         self.master = None
-        self.target_system = None
-        self.target_component = None
-        self.connect_to_autopilot()
-        
-    def connect_to_autopilot(self):
-        """ArduPilotに接続"""
-        try:
-            print(f"ArduPilot接続開始... ({TELEM_DEVICE} @ {TELEM_BAUD}bps)")
-            print("telem1通信接続")
+        self.rtscts = bool(device) and device.startswith("/dev/ttyAMA")
+
+    def connect(self):
+        if self.url:
+            print(f"接続文字列: {self.url}")
+            self.master = mavutil.mavlink_connection(self.url)
+        else:
+            print(f"接続先: {self.device} ({self.baud} bps, rtscts={self.rtscts})")
             self.master = mavutil.mavlink_connection(
-                TELEM_DEVICE, TELEM_BAUD, rtscts=True
-            )
+                self.device, baud=self.baud, rtscts=self.rtscts)
 
-            print(f"Heartbeat待機中... (最大{HEARTBEAT_TIMEOUT_SEC:.0f}s)")
-            heartbeat = self.master.wait_heartbeat(timeout=HEARTBEAT_TIMEOUT_SEC)
-            if heartbeat is None:
-                raise TimeoutError(
-                    f"Heartbeat未受信: {TELEM_DEVICE}。配線(TX/RXクロス・GND)と"
-                    "SERIAL1_BAUD/SERIAL1_PROTOCOLを確認してください。"
-                    "Pi5では /dev/ttyAMA0 が GPIO14(TXD0)/15(RXD0) です。"
-                )
+        print(f"Heartbeat 待機中... (最大 {self.heartbeat_timeout:.0f}s)")
+        try:
+            hb = self.master.wait_heartbeat(timeout=self.heartbeat_timeout)
+        except Exception as e:
+            print(f"❌ ハートビート受信前に通信が切断されました: {e}")
+            return False
+        if hb is None:
+            print("❌ ハートビートを受信できませんでした"
+                  "（電源・配線・baud・ブリッジの状態を確認してください）")
+            return False
 
-            self.target_system = self.master.target_system
-            self.target_component = self.master.target_component
-            
-            print(f"Heartbeat received from system {self.target_system}, component {self.target_component}")
-            
-            # 接続確認
+        print(f"Heartbeat received from system {self.master.target_system}, "
+              f"component {self.master.target_component}")
+
+        # 接続確認（EKF/send_GPS3.py と同じ。失敗しても送信は続行する）
+        try:
             self.master.mav.command_long_send(
-                self.target_system,
-                self.target_component or 1,
+                self.master.target_system,
+                self.master.target_component or 1,
                 mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE,
                 0,
                 mavutil.mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION,
-                0, 0, 0, 0, 0, 0
-            )
-            
+                0, 0, 0, 0, 0, 0)
             msg = self.master.recv_match(type='AUTOPILOT_VERSION', blocking=True, timeout=2)
             if msg:
-                print("ArduPilot接続成功!")
-                print(f"Flight SW Version: {msg.flight_sw_version}")
-                return True
+                print(f"ArduPilot接続成功! Flight SW Version: {msg.flight_sw_version}")
             else:
-                print("AUTOPILOT_VERSION受信タイムアウト")
-                return False
-                
+                print("AUTOPILOT_VERSION受信タイムアウト（送信は継続します）")
         except Exception as e:
-            print(f"ArduPilot接続失敗: {e}")
-            if self.master is not None:
-                try:
-                    self.master.close()
-                except Exception:
-                    pass
-            self.master = None
+            print(f"AUTOPILOT_VERSION確認をスキップ: {e}")
+        return True
+
+    def send_gps_input(self, sample):
+        """1 サンプルを GPS_INPUT として送信する。"""
+        if self.master is None:
             return False
-    
-    def send_gps_input(self, lat_e7, lon_e7, alt_m, yaw_cdeg, unix_time_sec):
-        """GPS_INPUTメッセージ送信"""
-        if not self.master:
-            return False
-        
         try:
-            yaw_cdeg = encode_gps_input_yaw_cdeg(yaw_cdeg)
-
-            # Unix時刻 → GPS週/ミリ秒 変換
-            # 315964800 = Unix秒差 (1970-01-01 → 1980-01-06), +18 = 閏秒補正
-            gps_seconds = unix_time_sec - 315964800 + 18
-            gps_week     = int(gps_seconds // 604800)
-            gps_week_ms  = int((gps_seconds % 604800) * 1000)
-
+            gps_week, gps_week_ms = unix_to_gps_week(sample["unix_time_sec"])
+            yaw_cdeg = encode_gps_input_yaw_cdeg(sample["yaw_cdeg"])
             self.master.mav.gps_input_send(
-                int(unix_time_sec * 1e6),  # time_usec (Motive Unix時刻)
-                0,                          # gps_id
-                0,                          # ignore_flags
-                gps_week_ms,                # time_week_ms
-                gps_week,                   # time_week
-                3,                          # fix_type: 3D Fix
-                int(lat_e7),               # lat (degE7)
-                int(lon_e7),               # lon (degE7)
-                alt_m,                     # alt (m)
-                0.8,                       # hdop
-                1.0,                       # vdop
-                0.0, 0.0, 0.0,             # vn, ve, vd (m/s)
-                0.1,                       # speed_accuracy
-                0.01,                      # horiz_accuracy
-                0.01,                      # vert_accuracy
-                12,                        # satellites_visible
-                yaw_cdeg                   # yaw (cdeg)
-            )
+                int(sample["unix_time_sec"] * 1e6),  # time_usec
+                self.gps_id,                          # gps_id
+                0,                                    # ignore_flags
+                gps_week_ms,                          # time_week_ms
+                gps_week,                             # time_week
+                GPS_FIX_TYPE_3D,                      # fix_type
+                int(sample["lat_e7"]),                # lat [degE7]
+                int(sample["lon_e7"]),                # lon [degE7]
+                sample["alt_m"],                      # alt [m]
+                GPS_HDOP,
+                GPS_VDOP,
+                0.0, 0.0, 0.0,                        # vn, ve, vd（速度は送らない）
+                GPS_SPEED_ACCURACY,
+                GPS_HORIZ_ACCURACY,
+                GPS_VERT_ACCURACY,
+                GPS_SATELLITES,
+                yaw_cdeg)                             # yaw [cdeg]
             return True
-            
         except Exception as e:
             print(f"GPS_INPUT送信エラー: {e}")
             return False
-    
-    # NOTE: send_system_time() は削除された。
-    # SYSTEM_TIME MAVLink メッセージは ArduPilot V4.7.0-dev において
-    # SYST ログタイプが未定義であるため、BIN ログに記録されない。
-    # 本来 SYSTEM_TIME は ArduPilot の RTC を Unix 時刻に同期するために
-    # 使用される可能性がある（GPS がない環境での時刻合わせ等）。
-    # そのため、将来的に SYST ログタイプが実装された場合には、
-    # 本メソッドの再追加を検討すること。
 
-class UDPReceiver:
-    def __init__(self, host='0.0.0.0', port=15769):
-        """UDP受信クラス"""
+    def close(self):
+        if self.master is not None:
+            try:
+                self.master.close()
+            except Exception:
+                pass
+            self.master = None
+
+
+# ================================
+# Motive UDP 受信
+# ================================
+
+class MotiveUDP:
+    """Motive からの UDP（既定 15769）を受信し、最新サンプルだけを返す。"""
+
+    def __init__(self, host=DEFAULT_UDP_HOST, port=DEFAULT_UDP_PORT):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((host, port))
+        self.sock.setblocking(False)
         self.host = host
         self.port = port
-        self.socket = None
-        self.setup_udp()
-    
-    def setup_udp(self):
-        """UDP受信設定"""
-        try:
-            self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.socket.bind((self.host, self.port))
-            self.socket.settimeout(0.1)  # ノンブロッキング用タイムアウト
-            print(f"UDP受信開始: {self.host}:{self.port}")
-            return True
-        except Exception as e:
-            print(f"UDP設定エラー: {e}")
-            return False
-    
-    def receive_data(self):
-        """データ受信（23バイト固定長バイナリ）"""
-        try:
-            data, addr = self.socket.recvfrom(2048)
-            if len(data) < 23:
-                return None, None
-            # フォーマット: uint8 rigid_body_id, int32×3 (lat/lon/alt), uint16 yaw, float64 (unix_time)
-            unpacked = struct.unpack('<BiiiHd', data[:23])
-            return unpacked, addr
-        except socket.timeout:
-            return None, None
-        except Exception as e:
-            return None, None
-    
+        print(f"UDP受信開始: {host}:{port}")
+
+    def recv_latest(self, rigid_body_id=None):
+        """溜まっているパケットを読み捨てて最新だけ返す（無ければ None）。"""
+        latest = None
+        while True:
+            try:
+                data, _addr = self.sock.recvfrom(2048)
+            except (BlockingIOError, socket.timeout):
+                break
+            except OSError:
+                break
+            sample = decode_motive_packet(data)
+            if sample is not None and (
+                rigid_body_id is None or sample["rigid_body_id"] == rigid_body_id
+            ):
+                sample["recv_time"] = time.monotonic()
+                latest = sample
+        return latest
+
     def close(self):
-        """ソケットクローズ"""
-        if self.socket:
-            self.socket.close()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
-class PeriodicSender:
-    def __init__(self, ardupilot_connector, rate_hz=15):
-        """定期送信クラス（15Hz）"""
-        self.ardupilot = ardupilot_connector
-        self.rate_hz = rate_hz
-        self.interval = 1.0 / rate_hz  # 66.67ms間隔
-        self.latest_data = None
-        self.data_lock = threading.Lock()
-        self.running = False
-        self.send_thread = None
-        
-        # 統計
-        self.send_count = 0
-        self.success_count = 0
-        self.timing_errors = []
-        
-    def update_data(self, lat_e7, lon_e7, alt_mm, yaw_cdeg, unix_time_sec):
-        """最新データ更新（バイナリ受信値: lat/lon=degE7, alt=mm, yaw=cdeg）"""
-        with self.data_lock:
-            self.latest_data = {
-                'lat_e7': lat_e7,
-                'lon_e7': lon_e7,
-                'alt_m': alt_mm / 1000.0,  # mm → m
-                'yaw_cdeg': yaw_cdeg,
-                'unix_time_sec': unix_time_sec,
-                'timestamp': time.time()
-            }
-    
-    def start(self):
-        """定期送信開始"""
-        self.running = True
-        self.send_thread = threading.Thread(target=self._send_loop, daemon=True)
-        self.send_thread.start()
-        print(f"定期送信開始: {self.rate_hz}Hz ({self.interval*1000:.1f}ms間隔)")
-    
-    def stop(self):
-        """定期送信停止"""
-        self.running = False
-        if self.send_thread:
-            self.send_thread.join()
-    
-    def _send_loop(self):
-        """定期送信ループ（高精度タイミング制御）"""
-        next_send_time = time.time()
-        
-        while self.running:
-            current_time = time.time()
-            
-            # 次の送信時刻を計算
-            next_send_time += self.interval
-            
-            # 送信時刻まで待機（高精度）
-            sleep_time = next_send_time - current_time
-            if sleep_time > 0:
-                if sleep_time > 0.001:  # 1ms以上なら通常のsleep
-                    time.sleep(sleep_time - 0.001)
-                
-                # 残り時間は高精度待機
-                while time.time() < next_send_time:
-                    pass
-            
-            # タイミング誤差記録
-            actual_time = time.time()
-            timing_error = (actual_time - next_send_time) * 1000  # ms
-            self.timing_errors.append(timing_error)
-            if len(self.timing_errors) > 100:  # 最新100回分のみ保持
-                self.timing_errors.pop(0)
-            
-            # データ送信
-            with self.data_lock:
-                if self.latest_data:
-                    success = self.ardupilot.send_gps_input(
-                        self.latest_data['lat_e7'],
-                        self.latest_data['lon_e7'],
-                        self.latest_data['alt_m'],
-                        self.latest_data['yaw_cdeg'],
-                        self.latest_data['unix_time_sec']
-                    )
-                    
-                    self.send_count += 1
-                    if success:
-                        self.success_count += 1
-                    
-                    # 統計表示（5秒ごと）
-                    if self.send_count % (self.rate_hz * 5) == 0:
-                        avg_error = sum(self.timing_errors) / len(self.timing_errors)
-                        max_error = max(self.timing_errors)
-                        min_error = min(self.timing_errors)
-                        success_rate = self.success_count / self.send_count * 100
-                        
-                        print(f"[15Hz送信] 送信: {self.send_count}, 成功率: {success_rate:.1f}%")
-                        print(f"  タイミング誤差: 平均{avg_error:.3f}ms, 最大{max_error:.3f}ms, 最小{min_error:.3f}ms")
-            
-            # 時刻ずれが大きい場合は再同期
-            if abs(timing_error) > 10:  # 10ms以上ずれた場合
-                next_send_time = time.time()
 
-def motive_to_ardupilot_bridge_15hz():
-    """
-    Motive→ArduPilot 15Hzブリッジメイン関数
-    """
-    
+# ================================
+# メイン
+# ================================
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        description="Forward Motive UDP data to ArduPilot as GPS_INPUT")
+    p.add_argument("--device", default=DEFAULT_DEVICE,
+                   help=f"シリアルデバイス (既定: {DEFAULT_DEVICE})。'auto' で USB 優先")
+    p.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Serial baud (default: %(default)s)")
+    p.add_argument("--url", default=None,
+                   help="MAVLink 接続文字列 (例: udpin:0.0.0.0:14560)。指定時は --device/--baud を無視")
+    p.add_argument("--udp-host", default=DEFAULT_UDP_HOST, help="Motive UDP の bind アドレス")
+    p.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT,
+                   help=f"Motive UDP ポート (既定: {DEFAULT_UDP_PORT})")
+    p.add_argument("--rate", type=float, default=DEFAULT_RATE_HZ,
+                   help=f"GPS_INPUT 送信レート [Hz] (既定: {DEFAULT_RATE_HZ})")
+    p.add_argument("--gps-id", type=int, default=0, help="GPS_INPUT の gps_id (既定: 0)")
+    p.add_argument("--heartbeat-timeout", type=float, default=15.0,
+                   help="ハートビート待機の上限 [s]")
+    p.add_argument("--rigid-body-id", type=int, choices=range(256), metavar="ID",
+                   default=os.environ.get("ARHOOK_RIGID_BODY_ID") or None,
+                   help="Motive rigid body ID (0-255), defaults to ARHOOK_RIGID_BODY_ID")
+    bridge = p.add_mutually_exclusive_group()
+    bridge.add_argument("--stop-bridge", action="store_true",
+                        help="Temporarily stop mavlink-bridge and restore it on exit")
+    bridge.add_argument("--no-stop-bridge", dest="stop_bridge", action="store_false",
+                        help="Leave mavlink-bridge running if active (default)")
+    p.set_defaults(stop_bridge=False)
+    p.add_argument("--dry-run", action="store_true",
+                   help="設定表示のみ（ブリッジ停止・接続・送信をしない）")
+    return p
+
+
+def resolve_device(device):
+    if device == "auto":
+        return DEFAULT_DEVICE if os.path.exists(DEFAULT_DEVICE) else "/dev/ttyACM1"
+    return device
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.rigid_body_id is not None and not 0 <= args.rigid_body_id <= 255:
+        parser.error("ARHOOK_RIGID_BODY_ID must be between 0 and 255")
+    if args.rate <= 0:
+        print("❌ --rate は正の値で指定してください")
+        return 2
+
+    dev = resolve_device(args.device)
+    interval = 1.0 / args.rate
+    target = args.url or f"{dev} @{args.baud} bps"
+
     print("=" * 60)
-    print("Motive to ArduPilot Bridge (15Hz定期送信)")
+    print("Motive → ArduPilot GPS_INPUT sender (direct-phase)")
     print("=" * 60)
-    print(
-        "ℹ 注意: ArduPilotはGPS_INPUTのyaw=0を「ヨー不明」として扱います。"
-        "そのため真北0°は36000 cdeg (360°) に変換して送信します。"
-    )
-    print(
-        f"ℹ TELEM1: {TELEM_DEVICE} @ {TELEM_BAUD}bps "
-        f"(Heartbeat timeout {HEARTBEAT_TIMEOUT_SEC:.0f}s)"
-    )
-    if TARGET_RIGID_BODY_ID is None:
-        print(
-            "ℹ 注意: 剛体IDでフィルタしていません。"
-            "複数IDを受信すると最後に受信したIDの位置・yawを送信します。"
-            "固定するには環境変数 ARHOOK_RIGID_BODY_ID を指定してください。"
-        )
-    else:
-        print(f"ℹ 剛体ID {TARGET_RIGID_BODY_ID} のデータのみ送信します。")
-    
-    # ArduPilot接続
-    ardupilot = ArduPilotConnector()
-    if not ardupilot.master:
-        print("ERROR: ArduPilot接続に失敗しました")
-        return
-    
-    # UDP受信設定
-    udp_receiver = UDPReceiver('0.0.0.0', 15769)
-    if not udp_receiver.socket:
-        print("ERROR: UDP受信設定に失敗しました")
-        return
-    
-    # 定期送信設定
-    periodic_sender = PeriodicSender(ardupilot, rate_hz=15)
-    periodic_sender.start()
-    
-    print("ブリッジ開始 - Motiveデータ受信中...")
-    print("15Hz（66.67ms間隔）でArduPilotに送信")
-    print("Ctrl+Cで停止")
-    
-    # 統計変数
-    packet_count = 0
-    last_stats_time = time.time()
-    received_rigid_body_ids = set()
-    mixed_id_warning_shown = False
-    
+    print(f"  FC        : {target}")
+    print(f"  UDP       : {args.udp_host}:{args.udp_port}")
+    print(f"  送信レート: {args.rate:g}Hz ({interval * 1000:.1f}ms)")
+    print(f"  Bridge    : {'stop temporarily' if args.stop_bridge else 'leave as is'}")
+    print(f"  Motive ID : {args.rigid_body_id if args.rigid_body_id is not None else 'all IDs'}")
+    if args.rigid_body_id is None:
+        print("  Set --rigid-body-id if the UDP stream contains more than one rigid body.")
+    print("=" * 60)
+
+    if args.dry_run:
+        print("\n[dry-run] 設定確認のみ。ブリッジ停止・接続・送信は行いません。")
+        return 0
+
+    # 1) mavlink-bridge を停止（既定）
+    if args.stop_bridge:
+        if not stop_bridge_for_run(None if args.url else dev):
+            return 2
+    elif not args.url and os.path.exists(dev):
+        holders = find_port_holders(dev)
+        if holders:
+            print(f"Port already in use: {dev}")
+            for pid, cmd in holders:
+                print(f"   - PID {pid}: {cmd}")
+            print("If mavlink-bridge owns the port, use --stop-bridge to free it.")
+            return 2
+
+    # 2) ArduPilot へ接続
+    link = ArduPilotLink(device=None if args.url else dev, baud=args.baud, url=args.url,
+                         heartbeat_timeout=args.heartbeat_timeout, gps_id=args.gps_id)
+    try:
+        if not link.connect():
+            return 1
+    except Exception as e:
+        print(f"❌ 接続に失敗しました: {e}")
+        link.close()
+        return 1
+
+    # 3) Motive UDP を開く
+    try:
+        udp = MotiveUDP(args.udp_host, args.udp_port)
+    except OSError as e:
+        print(f"❌ UDP {args.udp_host}:{args.udp_port} を開けません: {e}")
+        link.close()
+        return 2
+
+
+    latest = None
+    recv_count = 0
+    send_count = 0
+    success_count = 0
+    last_stats = time.monotonic()
+    last_stats_recv = 0
+    last_stats_send = 0
+    started = time.monotonic()
+    warned_no_data = False
+    next_send = time.monotonic()
+
+    print("\nMotiveデータ受信中... Ctrl+C で停止")
     try:
         while True:
-            # Motiveデータ受信
-            received_data, addr = udp_receiver.receive_data()
-            
-            if received_data is None:
-                continue
-                
-            packet_count += 1
-            
-            # データ処理（タプル展開: rigid_body_id, lat_e7, lon_e7, alt_mm, yaw_cdeg, unix_time_sec）
-            rigid_body_id, lat_e7, lon_e7, alt_mm, yaw_cdeg, unix_time_sec = received_data
-            
-            received_rigid_body_ids.add(rigid_body_id)
-            if (
-                TARGET_RIGID_BODY_ID is None
-                and len(received_rigid_body_ids) > 1
-                and not mixed_id_warning_shown
-            ):
-                mixed_id_warning_shown = True
-                print(
-                    "⚠ 複数の剛体IDを受信しています "
-                    f"({sorted(received_rigid_body_ids)})。剛体IDでフィルタして"
-                    "いないため、最後に受信したIDの位置・yawをPixhawkへ送信します。"
-                )
+            now = time.monotonic()
 
-            # 送信対象の剛体IDが指定されていれば、それ以外は捨てる
-            if (
-                TARGET_RIGID_BODY_ID is not None
-                and rigid_body_id != TARGET_RIGID_BODY_ID
-            ):
-                continue
+            # Motive の最新サンプル（UDP は毎周期ノンブロッキングで読み捨て）
+            sample = udp.recv_latest(args.rigid_body_id)
+            if sample is not None:
+                latest = sample
+                recv_count += 1
+                if recv_count % 100 == 0:
+                    ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+                    print(f"[{ts}] #{recv_count}: データ更新 (ID={sample['rigid_body_id']})")
+                    print(f"  位置: lat={sample['lat_e7'] / 1e7:.7f}, "
+                          f"lon={sample['lon_e7'] / 1e7:.7f}, alt={sample['alt_m']:.3f}m")
+                    print(f"  姿勢: yaw={sample['yaw_cdeg'] / 100:.2f}°  "
+                          f"Unix時刻: {sample['unix_time_sec']:.3f}")
 
-            periodic_sender.update_data(lat_e7, lon_e7, alt_mm, yaw_cdeg, unix_time_sec)
-            
-            # 詳細ログ（100パケットごと）
-            if packet_count % 100 == 0:
-                timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-                lat_deg = lat_e7 / 1e7
-                lon_deg = lon_e7 / 1e7
-                alt_m = alt_mm / 1000.0
-                yaw_deg = yaw_cdeg / 100.0
-                print(f"[{timestamp}] #{packet_count}: データ更新 (ID={rigid_body_id})")
-                print(f"  位置: lat={lat_deg:.7f}, lon={lon_deg:.7f}, alt={alt_m:.3f}m")
-                print(f"  姿勢: yaw={yaw_deg:.2f}°  Unix時刻: {unix_time_sec:.3f}")
-            
-            # 受信統計表示（10秒ごと）
-            current_time = time.time()
-            if current_time - last_stats_time >= 10.0:
-                packet_rate = packet_count / (current_time - (last_stats_time - 10.0))
-                print(f"UDP受信レート: {packet_rate:.1f} pkt/s")
-                last_stats_time = current_time
-                
+            # GPS_INPUT 送信（データが来るまでは送らない）
+            if latest is not None:
+                ok = link.send_gps_input(latest)
+                send_count += 1
+                if ok:
+                    success_count += 1
+            elif not warned_no_data and now - started >= 10.0:
+                print(f"⚠ Motive からのデータがまだありません"
+                      f"（UDP {args.udp_host}:{args.udp_port} を確認）")
+                warned_no_data = True
+
+            # 5秒ごとの統計
+            if now - last_stats >= 5.0:
+                dt = now - last_stats
+                recv_rate = (recv_count - last_stats_recv) / dt
+                sends = send_count - last_stats_send
+                ok_rate = (success_count / send_count * 100) if send_count else 0.0
+                print(f"[{dt:.1f}s] UDP受信 {recv_rate:.1f} pkt/s | "
+                      f"送信 {sends} 回 | 成功率 {ok_rate:.1f}%")
+                if latest is not None:
+                    age = now - latest["recv_time"]
+                    print(f"  最新データ: {age:.2f}s 前 "
+                          f"lat={latest['lat_e7'] / 1e7:.7f} "
+                          f"lon={latest['lon_e7'] / 1e7:.7f} "
+                          f"yaw={latest['yaw_cdeg'] / 100:.2f}°")
+                last_stats = now
+                last_stats_recv = recv_count
+                last_stats_send = send_count
+
+            # 周期スケジューリング（一定間隔、遅れたら再同期）
+            next_send += interval
+            sleep_time = next_send - time.monotonic()
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+            else:
+                next_send = time.monotonic()
+
     except KeyboardInterrupt:
         print("\n" + "=" * 60)
-        print("ブリッジ停止")
-        print("=" * 60)
-        
-        # 最終統計
-        print(f"UDP受信パケット数: {packet_count}")
-        print(f"15Hz送信回数: {periodic_sender.send_count}")
-        print(f"送信成功回数: {periodic_sender.success_count}")
-        
-        if periodic_sender.send_count > 0:
-            success_percentage = periodic_sender.success_count / periodic_sender.send_count * 100
-            print(f"送信成功率: {success_percentage:.2f}%")
-        
-        if periodic_sender.timing_errors:
-            avg_error = sum(periodic_sender.timing_errors) / len(periodic_sender.timing_errors)
-            print(f"平均タイミング誤差: {avg_error:.3f}ms")
-        
-        print("=" * 60)
-        
-    except Exception as e:
-        print(f"予期しないエラー: {e}")
-        
+        print("停止要求を受理しました")
     finally:
-        # クリーンアップ
-        periodic_sender.stop()
-        udp_receiver.close()
-        print("リソースをクリーンアップしました")
+        udp.close()
+        link.close()
+        elapsed = time.monotonic() - started
+        print(f"UDP受信: {recv_count} パケット / GPS_INPUT送信: {send_count} 回 "
+              f"（{elapsed:.1f}s）")
+        if send_count:
+            print(f"送信成功率: {success_count / send_count * 100:.2f}%")
+        print("=" * 60)
+
+    return 0
+
 
 if __name__ == "__main__":
-    motive_to_ardupilot_bridge_15hz()
+    sys.exit(main())
