@@ -1,4 +1,18 @@
-"""setup_RTK_V2: ekf-V2対応の全ArduPilot設定ツール（RTK運用 / 屋外）。
+"""setup_RTK_V3: ekf-V2対応の全ArduPilot設定ツール（RTK運用 / 屋外）。【ベータ: PID変更版】
+
+位置づけ:
+- setup_RTK_V2.py（RTK/ 直下）= 前回実機で動作した安定版。そのまま残す。
+- setup_RTK_V3.py（本ファイル）    = V2 を基点に PID / Observer ゲインを変更したベータ版。
+  フライト調整前提。飛行前に必ず --check で差分を確認すること。
+
+V2 からの主な変更（値のみ。キー集合も 157 -> 158）:
+- 水平位置制御: PSC_NE_POS_P 1.0 -> 4.0
+- 水平速度制御: PSC_NE_VEL_P 6.0 -> 5.0（Loiter 安定性のため低減）
+- レート制御:   ATC_RAT_RLL/PIT_P 0.04/0.05 -> 0.05/0.05、
+                ATC_RAT_RLL/PIT_D 0.0012 -> 0.003
+- 外力推定:     OBS_CORR_GAIN 0.0 -> 0.3、OBS_W_FREEZE 0 -> 1、
+                OBS_EKF_W_INIT 3.7699 (0.60 Hz) -> 3.3929 (0.54 Hz)、
+                OBS_PHASE_RLL / OBS_PHASE_PIT を新規追加（158 項目）
 
 完全プロファイル: EKF/setup_EKF_Observer5.py とキー集合一致の157項目。
 値差分はGPS/CAN/コンパス方位の9項目 + PSCゲイン2項目（PSC_NE_POS_P、PSC_D_VEL_D）の
