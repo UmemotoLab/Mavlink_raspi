@@ -322,7 +322,6 @@ params_to_set = {
     'FS_VIBE_ENABLE': (0, 'AP_Int8', '振動検出無効化'),
     'FS_DR_ENABLE': (0, 'AP_Int8', 'Dead Reckoning無効化'),
     'RTL_ALT_M': (0.5, 'AP_Float', 'RTL高度 [m]（旧RTL_ALT 50cm相当）'),
-
     # === シリアル設定（両プロファイル共通: 1000000） ===
     # TODO(2026-10-17実機確認): SERIAL1_BAUD 1000000を実機 --check で確認すること（未実施）。
     'SERIAL1_PROTOCOL': (2, 'AP_Int8', 'MAVLink2プロトコル'),
