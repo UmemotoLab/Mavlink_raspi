@@ -313,10 +313,9 @@ def main():
     parser = argparse.ArgumentParser(
         description="AR-hook CSVからHand−Cargoの相対位置・距離をプロットします。"
     )
-    parser.add_argument("csv_file", type=Path, help="AR-hookのCSVファイル（基準CSV）")
     parser.add_argument(
-        "second_csv_file", nargs="?", type=Path,
-        help="指定すると2つのCSVの位置オフセット適用前の相対位置・距離の差（CSV2−CSV1）を出力。NoOffset列を持つ新しいCSVが必要",
+        "csv_files", nargs="+", type=Path,
+        help="AR-hookのCSVファイル。複数指定すると隣接するCSV同士の差を出力",
     )
     parser.add_argument(
         "--max-motive-gap",
@@ -329,11 +328,15 @@ def main():
     if args.max_motive_gap <= 0:
         parser.error("--max-motive-gapは正の秒数を指定してください")
 
-    if args.second_csv_file is not None:
-        _plot_two_csv_delta(
-            args.csv_file, args.second_csv_file, args.max_motive_gap, args.no_show
-        )
+    if len(args.csv_files) >= 2:
+        for csv1, csv2 in zip(args.csv_files, args.csv_files[1:]):
+            print(f"比較: {csv1} vs {csv2}")
+            _plot_two_csv_delta(
+                csv1, csv2, args.max_motive_gap, args.no_show
+            )
         return
+
+    csv_file = args.csv_files[0]
 
     has_japanese_font = _configure_plot_font()
     if not has_japanese_font:
@@ -342,7 +345,7 @@ def main():
             "日本語表示には Yu Gothic / Meiryo / Noto Sans CJK JP などを導入してください。"
         )
 
-    rows, fields = _read_rows(args.csv_file)
+    rows, fields = _read_rows(csv_file)
     required = {
         "AR_Hand_Camera_Pose_Time_s",
         "AR_Cargo_Camera_Pose_Time_s",
@@ -436,7 +439,7 @@ def main():
     axis_distance.grid(True, alpha=0.3)
     axis_distance.legend(loc="best")
 
-    output = args.csv_file.with_name(args.csv_file.stem + "_hand_cargo_relative.png")
+    output = csv_file.with_name(csv_file.stem + "_hand_cargo_relative.png")
     fig.savefig(output, dpi=160)
     print(f"PNGを保存しました: {output}")
     print(
