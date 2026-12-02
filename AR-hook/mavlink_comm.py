@@ -760,6 +760,19 @@ class MavlinkComm:
                 self._attitude = message
                 self._attitude_seq += 1
                 self._attitude_at = now
+            elif msg_type == "STATUSTEXT":
+                text = getattr(message, "text", "")
+                if isinstance(text, bytes):
+                    text = text.decode("utf-8", errors="replace")
+                text = str(text).rstrip("\x00").strip()
+                if text:
+                    severity = getattr(message, "severity", None)
+                    prefix = (
+                        f"STATUSTEXT[{severity}]"
+                        if severity is not None
+                        else "STATUSTEXT"
+                    )
+                    transition_log = f"{prefix}: {text}"
         # ログ出力は状態ロックの外で行う（受信スレッドを I/O で止めない）。
         if transition_log:
             self._logger(transition_log)
