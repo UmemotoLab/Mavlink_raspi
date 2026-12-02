@@ -985,7 +985,7 @@ def motive_udp_listener():
         try:
             data, addr = sock.recvfrom(1024)
             if len(data) == struct.calcsize(MOTIVE_GPS_FORMAT):
-                rigid_body_id, lat_e7, lon_e7, alt_mm, _, _ = struct.unpack(
+                rigid_body_id, lat_e7, lon_e7, alt_mm, yaw_cdeg, packet_ts = struct.unpack(
                     MOTIVE_GPS_FORMAT, data
                 )
                 if rigid_body_id not in (1, 2):
@@ -1005,6 +1005,13 @@ def motive_udp_listener():
                     else:
                         motive_cargo_x, motive_cargo_y, motive_cargo_z = position
                         motive_cargo_pos_received = True
+                if rigid_body_id == 1:
+                    publish_gps_input_pose(
+                        1,
+                        position,
+                        packet_ts,
+                        yaw_rad=math.radians(yaw_cdeg / 100.0),
+                    )
                 continue
 
             if len(data) >= 39:
@@ -1032,6 +1039,12 @@ def motive_udp_listener():
                         motive_drone_y = my
                         motive_drone_z = mz
                         motive_drone_pos_received = True
+                    publish_gps_input_pose(
+                        1,
+                        (mx, my, mz),
+                        unpacked[9],
+                        yaw_rad=math.radians(unpacked[4] / 100.0),
+                    )
                         
                 elif rigid_body_id == 2:
                     # ✅ ID2-5 = 荷物マーカー（センサなし）
@@ -4098,6 +4111,10 @@ def main(argv=None):
         threading.Thread(
             target=motive_rigid_body_pose_udp_listener, daemon=True
         ).start()
+        if GPS_INPUT_ENABLED:
+            threading.Thread(
+                target=motive_udp_listener, daemon=True
+            ).start()
 
         no_camera_enabled = bool(
             getattr(args, "no_camera", False) or NO_CAMERA_ENABLED
