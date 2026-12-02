@@ -458,6 +458,7 @@ python3 test_csv_compat.py --csv ~/LOGS_Pixhawk6c/20261118_120000_1.csv
 |---|---|
 | 2026-11-18 | 初版。統合後 170 列のスキーマ文書化、`make_dummy_csv.py` と `test_csv_compat.py` の追加、後方互換ルールと実ログ確認観点を記載 |
 | 2026-11-25 | 離陸後の自動移動（`AR_HOOK_AUTO_START`）の 3 列を末尾に追加（173 列）。`Auto_Start_Phase` / `Auto_Start_Elapsed_s` / `Auto_Start_Dist_m` |
+| 2026-12-02 | カメラ無し検証モード（`--no-camera` / `AR_HOOK_NO_CAMERA=1`）を追加。**CSV の列は変更なし（173 列・順序も同じ。列の追加・削除・改名はしない）**。カメラ非依存の列（`GPS_*` / `Target_*` / `Pixhawk_*` / `Motive_*` / `Auto_Start_*`）は従来どおり記録され、カメラ由来の列は未検出のまま（`nan` / `0`）になる。`test_no_camera_mode.py` が列数・順序の不変を検証 |
 
 ### 検証結果（2026-11-18 時点）
 

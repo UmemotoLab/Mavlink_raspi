@@ -445,6 +445,38 @@ NaN などの異常計測では前回目標を維持する。
 - **実機未確認（NOT RUN）**: 実機 Pixhawk の `GUID_TIMEOUT` 実値と、キー操作だけの
   運用でタイムアウトが成立しないことは未確認です。
 
+### 1.13 カメラ無し検証モード（`--no-camera` / `AR_HOOK_NO_CAMERA`）
+
+**期待**: カメラを接続していない環境でも、**カメラ初期化で止まらずに** MAVLink・
+GUIDED 制御・キーボード・`GPS_INPUT`・CSV 記録だけを動かせる。**既定は無効（`0`）**で、
+何も指定しなければ従来動作（対話 3 と `camera_tracker_loop`）が 1 ビットも変わらない。
+フェイルセーフ側の判定（GUIDED 以外では送らない・スペースキー離陸は 1 回だけ・
+ディスアームで停止・CSV 保存）は**このモードでも同じコードを通る**。
+
+| 根拠 | 内容 |
+|---|---|
+| `AR-hook1.py:239-242` | `NO_CAMERA_ENV_VAR = "AR_HOOK_NO_CAMERA"` / `NO_CAMERA_ENABLED, NO_CAMERA_SOURCE = _env_flag_param(..., 0)`。既定 `False` |
+| `AR-hook1.py:184-197` | `_env_flag_param()`: `1/true/yes/on` が真、`0/false/no/off` が偽、それ以外は `sys.exit` で起動時エラー |
+| `AR-hook1.py:1250-1260` | `build_arg_parser()` の `--no-camera`（`action="store_true"`、既定 `False`）。`--sitl` 等と併用可 |
+| `AR-hook1.py:4102-4116` | 有効時は `show_camera_window = False` / `stream_camera = False` に固定し、対話 3 を出さない。`ℹ カメラ追従: 無効（…）` を 1 行表示 |
+| `AR-hook1.py:2546-2554` | `_run_no_camera_wait_loop()`（0.1 s 周期で `running=False` を待つ）。`camera_tracker_loop` の代わりにメインスレッドで実行 |
+| `AR-hook1.py:4152-4156` | 分岐は `main()` 内の 1 箇所だけ。`monitor_vehicle` / `record_data` / `control_loop` / `GpsInputSupplier` / `finalize_shutdown` は従来どおり |
+
+- 起動: `cd AR-hook && AR_HOOK_NO_CAMERA=1 python3 AR-hook1.py` / `python3 AR-hook1.py --no-camera`
+- **動く**: MAVLink 受信・GUIDED/armed 判定、キーボード setpoint（`u/m/h/l/w/z/t`）と定期再送、
+  スペースキー離陸、`GPS_INPUT`（`AR_HOOK_GPS_INPUT_ENABLE=1` のとき）、CSV 記録、Ctrl+C / ディスアームでの終了と CSV 保存
+- **動かない**: ArUco 検出・カメラ追従（`camera_tracker_loop` を実行しない）、カメラ映像の対話（対話 3）、
+  本体画面表示 / SSH 配信、`cv2` / Picamera2 の初期化（`cv2` を一切触らない）
+- **CSV**: 173 列のまま（列の追加・削除・改名はしない）。カメラ由来の列は未検出の `nan` / `0` になる
+- **用途**: カメラ無しで「離陸 → 手動キー → `GPS_INPUT` → 終了・CSV 保存」を確認する検証用。
+  **本番の追従実験には使わない**（追従しないため ArUco 誘導の確認にはならない）
+- 自動試験: `test_no_camera_mode.py`（29 件）。既定（`NO_CAMERA_ENABLED=False` / `NO_CAMERA_SOURCE="デフォルト"` /
+  `--no-camera` の既定 `False`）、フラグ・環境変数の有効/無効、不正値の起動時 `SystemExit`、
+  `main()` 経路（対話 3 を出さない・`_run_no_camera_wait_loop` を実行・`monitor_vehicle`/`record_data`/`control_loop`
+  を起動・`finalize_shutdown` で CSV 保存）、`cv2`/ArUco 非初期化、CSV 173 列の不変、キーボード setpoint の継続を検証
+- **未検証（NOT RUN）**: 実機 Pixhawk でのカメラ無し運用（`--no-camera` で離陸・キー操作・`GPS_INPUT`）は実施していません。
+  文書 `手動誘導マニュアル.md` §3.6 / §11.5 に手順のみ記載しています。
+
 ## 2. 注入試験（ハード無しで自動化）
 
 **実行**:
