@@ -342,7 +342,8 @@ SUMMARY: PASS 4 / FAIL 0 / ERROR 0
 ## 7. 結果の記入先
 
 1. **本書 §8**（詳細。1 実行 1 行）
-   - §8.1 実行結果、§8.2 環境、§8.3 `bench_log_check.py` の出力、§8.4 付録1 の記入欄
+   - §8.1 実行結果（A 専用）、§8.1.1 実行結果（B: GUIDED 離陸＋手動キー誘導。
+     2026-12-02 発行・**NOT RUN**）、§8.2 環境、§8.3 `bench_log_check.py` の出力、§8.4 付録1 の記入欄
 2. **[BENCH_RESULT.md](./BENCH_RESULT.md) §7.6「実機再計測の記録欄」**（要約。1 実行 1 行）
    - §7.6.1 = A（ベンチ再計測）、§7.6.2 = B（GUIDED 自動移動）、§7.6.3 = C（ArUco 互換）、
      §7.6.4 = D（yaw 撮像。索引は [CAMERA_YAW_MATERIAL.md](./CAMERA_YAW_MATERIAL.md)）
@@ -406,6 +407,47 @@ SUMMARY: PASS 4 / FAIL 0 / ERROR 0
 - **§8.1 は A（ベンチ再計測）専用**です。B（GUIDED 自動移動）は
   [BENCH_RESULT.md](./BENCH_RESULT.md) §7.6.2 / [実験手順書.md](./実験手順書.md) §6.1.3、
   C（ArUco 互換）は同 §7.6.3 に記入します。
+
+#### 8.1.1 B（GUIDED 離陸＋手動キー誘導）の記入欄（2026-12-02 発行 / NOT RUN）
+
+上の §8.1 は **A（ベンチ再計測）専用**と書かれていますが、本タスクの要件は「B の結果も §8.1 に追記」です。
+この食い違いは「実装と文書の乖離」として
+[実機検証B_GUIDED離陸チェックリスト.md](./実機検証B_GUIDED離陸チェックリスト.md) §9 D7 に記録し、
+**A の表と記述は変えずに**、B をこの小節へ分離して記入します。
+
+- 手順・安全条件・起動順序・コマンド・記録項目・合否基準・貼り付け先: 同チェックリスト §1〜§8
+- **実機実施 = NOT RUN**（2026-12-02 時点はチェックリストの発行のみ。実機実施は人間が行う）
+- 合否の正: B-1〜B-4 は実ログの該当行と `grep -c` の件数、B-5 は Motive 実測 2 点の差。
+  `bench_log_check.py` は AR-hook の起動ログを判定できない（`結果: 判定不能（入力不備）` / exit=2。
+  同チェックリスト §5.2）ため、B の判定には使いません。
+
+| # | 確認項目 | 実測 / 結果 | 判定 |
+|---|---|---|---|
+| B-1 | スペースキー離陸: `✓ スペースキーで離陸指令` の行数 = **1**（NAV_TAKEOFF 1 回）、`✓ 離陸高度到達` = **1**、実測到達高度 **≥ 1.35 m** | NOT RUN | NOT RUN |
+| B-2 | 手動キー: 1 回 **0.10 m**、水平 **1.20 m** / 上 **0.30 m** / 下 **0.20 m** のクランプ | NOT RUN | NOT RUN |
+| B-3 | setpoint 再送: `ℹ setpoint 定期再送: 5.0Hz（0.20s ごと、...）`、GCS 実測 Hz、30 s を超えて GUIDED が継続 | NOT RUN | NOT RUN |
+| B-4 | 1 ポート運用: `sudo fuser -v /dev/ttyAMA0` が AR-hook1.py の 1 プロセスのみ / `send_GPS3.py` 0 件 / `GPS_INPUT: 有効（15Hz, REF基準）` | NOT RUN | NOT RUN |
+| B-5 | 位置誤差: Motive 実測の開始位置と `AR_HOOK_START_LAT` / `AR_HOOK_START_LON` / `AR_HOOK_START_HEIGHT_M` の差 | NOT RUN | NOT RUN |
+
+実施条件（B。実測したときに埋める）:
+
+| 項目 | 記入 |
+|---|---|
+| 実施日時（JST） / 実施者 | NOT RUN |
+| リポジトリ HEAD（`git rev-parse HEAD`） | NOT RUN |
+| プロペラ / 固定（プロペラ無し・固定 / プロペラ装着 のどちらか） | NOT RUN |
+| 既定から変えた環境変数（`AR_HOOK_GPS_INPUT_ENABLE=1` 以外） | NOT RUN |
+| Raspberry Pi / OS / Python / pymavlink / OpenCV | NOT RUN |
+| Pixhawk ファーム / `GUID_TIMEOUT` / `GUID_OPTIONS`（`--check` の読み取りのみ） | NOT RUN |
+| AR-hook ログ（`~/arhook_verify_logs/runB_*.txt`）/ CSV のパス | NOT RUN |
+| 中断（時刻・理由） | NOT RUN |
+
+生ログ（該当行をそのまま。要約・言い換えをしない）:
+
+```text
+NOT RUN
+```
+
 
 ### 8.2 環境
 

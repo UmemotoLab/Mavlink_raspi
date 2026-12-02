@@ -389,6 +389,9 @@ HEARTBEAT は **61 件すべて `sys=1` / `comp=1` / `base_mode=0x51` / `custom_
   1 セッション（RTS-CTS 有効 3 run + `--no-rtscts` 1 run）。**ただし電源投入直後の条件は未達**で、
   行 1（`run1_boot`）は `NOT RUN` のままです。**B（§7.6.2）・C（§7.6.3）・D（§7.6.4）は `NOT RUN`。**
   実測ログの実体（`~/arhook_verify_logs/run*.txt`）はリポジトリにコミットしていません。
+- 2026-12-02 追記: **B-1〜B-5（スペースキー離陸＋手動キー誘導）の実行チェックリストを発行**しました
+  （[実機検証B_GUIDED離陸チェックリスト.md](./実機検証B_GUIDED離陸チェックリスト.md)）。実機実施は
+  **未実施（`NOT RUN`）**で、結果欄は §7.6.2 の「B-1〜B-5」表です（チェックリストの発行は実測ではない）。
 - 1 回の実機セッションで **A（ベンチ再計測）・B（GUIDED 自動移動）・C（ArUco 互換）・D（yaw 撮像）**
   をまとめて実施し、A は 7.6.1、B は 7.6.2、C は 7.6.3、D は
   [CAMERA_YAW_MATERIAL.md](./CAMERA_YAW_MATERIAL.md) に記入します。
@@ -503,6 +506,35 @@ Motive 真値の測り方（推測で埋めないための定義）:
   （REF の値と Motive の値を直接引き算しない）。
 - 高度は `Motive_Drone_Z_m` の差（Down 方向、+ が下降）で評価します。
 
+##### 7.6.2.1 B-1〜B-5 スペース離陸＋手動キー誘導（2026-12-02 発行 / 実機実施 = NOT RUN）
+
+上の B1〜B10 は `AR_HOOK_AUTO_START`（**自動移動**）の項目です。同じ §7.6.2 に、実験運用
+（スペースキー離陸 → キーボードで移動）の検証 **B-1〜B-5** の欄を分けて置きます（節番号が同じで
+内容が異なる点は「実装と文書の乖離」として
+[実機検証B_GUIDED離陸チェックリスト.md](./実機検証B_GUIDED離陸チェックリスト.md) §9 D6 に記録）。
+
+手順・安全条件・コマンド・合否基準・貼り付け先: 同チェックリスト §1〜§8。
+**実機実施は人間のみ。2026-12-02 時点はチェックリストの発行だけで、実機実施はしていません（`NOT RUN`）。**
+
+| # | 確認項目 | 実測 / 結果 | 判定 |
+|---|---|---|---|
+| B-1 | スペースキー離陸: `✓ スペースキーで離陸指令` の行数（= NAV_TAKEOFF の送信回数）が **1**、`✓ 離陸高度到達` が **1**、実測到達高度が **1.35 m 以上** | NOT RUN | NOT RUN |
+| B-2 | 手動キー: 1 回 **0.10 m**（`KEY:` 行の差）、水平 **1.20 m** / 上 **0.30 m** / 下 **0.20 m** のクランプ | NOT RUN | NOT RUN |
+| B-3 | setpoint 再送: 起動ログ `ℹ setpoint 定期再送: 5.0Hz（0.20s ごと、...）`、GCS 実測 Hz、30 s（`GUID_TIMEOUT`）を超えて GUIDED が継続 | NOT RUN | NOT RUN |
+| B-4 | 1 ポート運用（C 案）: `sudo fuser -v /dev/ttyAMA0` が **AR-hook1.py の 1 プロセスのみ**、`send_GPS3.py` 0 件、`GPS_INPUT: 有効（15Hz, REF基準）` | NOT RUN | NOT RUN |
+| B-5 | 位置誤差: Motive 実測の開始位置と `AR_HOOK_START_LAT` / `AR_HOOK_START_LON` / `AR_HOOK_START_HEIGHT_M` の差 | NOT RUN | NOT RUN |
+
+- 実測ログ（`~/arhook_verify_logs/runB_*.txt`）と CSV は**リポジトリにコミットしません**（§7.6 の方針）。
+  実測が入るまで 5 行とも `NOT RUN` のまま残します（削除しない）。
+- B-3 の実測レートは AR-hook のログに出ません（`resend_target_if_due()` は送信ログを出さない）。
+  GCS の MAVLink Inspector / tlog で測ります（チェックリスト §4 B-3）。
+- `bench_log_check.py` は `bench_check.py` の出力用で、AR-hook の起動ログは判定できません
+  （`結果: 判定不能（入力不備）` / exit=2。チェックリスト §5.2）。B は grep の件数・該当行と
+  GCS / CSV の実測で判定します。
+- B-1 の到達高度は、プロペラ無し・機体固定では観測できません（物理的に上昇しない）。
+  実施条件（プロペラの有無）を必ず併記してください（チェックリスト §1.1）。
+
+
 #### 7.6.3 C. OpenCV 4.6 / ArUco 互換（2f83c）
 
 | # | 確認項目 | 実測 / 結果 |
@@ -609,3 +641,8 @@ exit=0
   `cd AR-hook && python3 -m pytest -q -p no:cacheprovider --ignore=archive`
   → **218 passed / 0 failed（41.54 s）**（本作業環境の Mac。ハードウェア不要のオフライン試験）。
   Pi 実機（venv）での同スイートは §7.6.1 のとおり 198 passed / 2 skipped / 7 subtests passed。
+- **2026-12-02（§7.6.2.1 の追記時）**: `--collect-only` で **344 tests collected**、実行は
+  `python3 -m pytest -q -p no:cacheprovider --ignore=archive` を実行環境の 30 秒制限のため
+  4 つのファイル群に分割して **95 + 92 + 128 + 29 = 344 passed / 0 failed（13 warnings）**。
+  `python3 -m py_compile AR-hook/AR-hook1.py` も成功。**追記は文書のみ**で、コード・テスト・
+  既定値・CSV の列は変更していません（実機の判定は §7.6.2.1 のとおり `NOT RUN`）。
