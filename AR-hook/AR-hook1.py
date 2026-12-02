@@ -236,6 +236,10 @@ TAKEOFF_ALT, TAKEOFF_ALT_SOURCE = _env_float_param(
 AUTO_TAKEOFF_ENABLED, AUTO_TAKEOFF_SOURCE = _env_flag_param(
     AUTO_TAKEOFF_ENV_VAR, 0
 )
+NO_CAMERA_ENV_VAR = "AR_HOOK_NO_CAMERA"
+NO_CAMERA_ENABLED, NO_CAMERA_SOURCE = _env_flag_param(
+    NO_CAMERA_ENV_VAR, 0
+)
 # ───── GUIDED setpoint の定期再送（送信が途切れたときの保険）─────
 # カメラ追従（40Hz）とキー入力（押した瞬間だけ）では、手動キー運用や離陸直後
 # （キーを離している間）に setpoint が途切れ、ArduPilot の GUIDED 目標タイムアウト
@@ -1243,6 +1247,15 @@ def build_arg_parser():
         )
     )
     add_connection_arguments(parser)
+    parser.add_argument(
+        "--no-camera",
+        action="store_true",
+        default=False,
+        help=(
+            "カメラを開かずに GUIDED 制御・MAVLink・キーボード操作のみを実行する"
+            f"（環境変数 {NO_CAMERA_ENV_VAR}=1 でも有効）"
+        ),
+    )
     return parser
 
 
@@ -2528,6 +2541,16 @@ def auto_start_update(comm, now_s=None):
         send_local_target(
             comm, target_cmd[0], target_cmd[1], target_cmd[2], home_down_m)
     return True
+
+
+def _run_no_camera_wait_loop():
+    """カメラ無し検証モード（--no-camera / AR_HOOK_NO_CAMERA=1）の待機ループ。
+
+    camera_tracker_loop の代わりにメインスレッドで running=False を待ち、
+    monitor_vehicle / control_loop / GPS_INPUT / record_data を継続させる。
+    """
+    while running:
+        time.sleep(0.1)
 
 
 def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
@@ -4076,14 +4099,30 @@ def main(argv=None):
             target=motive_rigid_body_pose_udp_listener, daemon=True
         ).start()
 
-        # ローカル表示またはSSHブラウザ配信を選択
-        choice = input_with_timeout(
-            "カメラ映像 1:本体画面 2:なし 3:SSH先のブラウザ (デフォルト2): ",
-            timeout=15,
-            default='2',
+        no_camera_enabled = bool(
+            getattr(args, "no_camera", False) or NO_CAMERA_ENABLED
         )
-        show_camera_window = choice.strip() == '1'
-        stream_camera = choice.strip() == '3'
+        if no_camera_enabled:
+            no_camera_source = (
+                "--no-camera"
+                if getattr(args, "no_camera", False)
+                else f"{NO_CAMERA_ENV_VAR}={NO_CAMERA_SOURCE}"
+            )
+            print(
+                f"ℹ カメラ追従: 無効（{no_camera_source}。"
+                "GUIDED 制御・MAVLink・GPS_INPUT・キーボード操作のみ実行）"
+            )
+            show_camera_window = False
+            stream_camera = False
+        else:
+            # ローカル表示またはSSHブラウザ配信を選択
+            choice = input_with_timeout(
+                "カメラ映像 1:本体画面 2:なし 3:SSH先のブラウザ (デフォルト2): ",
+                timeout=15,
+                default='2',
+            )
+            show_camera_window = choice.strip() == '1'
+            stream_camera = choice.strip() == '3'
         if stream_camera:
             try:
                 stream_server = start_camera_stream_server()
@@ -4110,8 +4149,11 @@ def main(argv=None):
         )
         control_thread.start()
         
-        # カメラ追跡ループをメインスレッドで実行 (OpenCV GUI of main thread workaround)
-        camera_tracker_loop(comm, show_camera_window, stream_camera)
+        if no_camera_enabled:
+            _run_no_camera_wait_loop()
+        else:
+            # カメラ追跡ループをメインスレッドで実行 (OpenCV GUI of main thread workaround)
+            camera_tracker_loop(comm, show_camera_window, stream_camera)
         
     except KeyboardInterrupt:
         print("\n⚠ ユーザーによる強制終了 (Ctrl+C) を検出しました。")
