@@ -6,6 +6,9 @@
 - 実行環境: Python 3.9.6 / pytest 8.4.2 / numpy 2.0.2（cv2・pytz はテスト内でモック）
 - 変更はワーキングツリーのみ（コミット・プッシュ・ブランチ操作なし）
 - 差分退避: `~/arhook_patches/verify-failsafe.patch`
+- 2026-12-02 追記: **§3.3 アームとディスアームの手段別可否表 / §3.4 緊急停止（任意）/ §3.5 実機確認項目（NOT RUN）/ 付録 B**。
+  追記は**文書のみ**（`AR-hook1.py` / `setup_AR-hook1.py` と既定値は変更していません）。退避は `~/arhook_patches/tx-disarm-safety.patch`。
+  ブランチは `feature/arhook-fixes` のみを使用（`main` は `1c6aca1` のまま）。
 
 > 統合メモ（feature/arhook-fixes）:
 > 本チェックリストのベンチ再現ツールは、統合時に `bench_check.py` から
@@ -24,6 +27,7 @@
 | 注入試験（自動テスト） | 10/10 PASS（`test_failsafe_injection.py`） |
 | 既存テストの回帰 | `test_attitude_freshness` 12/12、`test_target_limiter` 12/12、`test_mavlink_comm` 13/13、`test_local_frame` 8/8、`test_mav_send_lock` 成功 |
 | ベンチ再現 | `bench_failsafe_check.py` を追加（送信しない受信モニタ / Motive UDP 停止注入 / 手順表示） |
+| 送信機でのディスアーム（「いつでもアームを切れる」要件） | **現行設定で満たされている**。`RC9_OPTION=153`（ArmDisarm）の AUXSWITCH ディスアームはモード・飛行状態を問わず受け付けられる。反面 **GUIDED では送信機からアームできない**（`GUID_OPTIONS=64` で bit0 無効）。手段別の可否表は §3.3、実機確認項目（NOT RUN）は §3.5 |
 | 未確認 | 実機 Pixhawk の GUID_TIMEOUT・RC オーバーライド、実画像でのマーカーロスト、実 Motive 停止、アームを伴う離陸・ディスアーム |
 | 未確認（偽 armed 対策の実機確認） | **NOT RUN**。対策後の実機ベンチでの武装判定（偽 armed の有無・誤停止の有無・遷移ログの実出力）は未実施。記入欄は §1.3.2 |
 
@@ -504,7 +508,7 @@ python3 bench_failsafe_check.py --offline        # 既存テストを含めて�
 | 操作 | 機体（Pixhawk）の挙動 | AR-hook の挙動 | 記録（CSV / 映像）への影響 | 根拠 | Pixhawk 側設定への依存 |
 |---|---|---|---|---|---|
 | **GUIDED 解除**（送信機のモードスイッチで STABILIZE / LOITER 等へ） | パイロットのモードに従う。Guided 目標は追従しない | HEARTBEAT の `custom_mode` 変化を検出し、`guided/takeoff_sent/takeoff_reached/initial_target_set` をリセット（L1404-1405）。setpoint は送らない（L1063-1081） | 記録は継続。CSV は目標値の更新が止まる。MP4 はローカル表示時のみ継続 | L1393-1405, L2319-2329, L2639-2648 | モード番号・スイッチ割当は機体設定依存 |
-| **ディスアーム**（送信機または GCS） | モータ停止（空中なら落下） | armed=True→False を検出して `running=False`（L1406-1408）。カメラ/制御ループ終了 → `comm.stop()` → `save_csv()`（L3019-3031） | CSV は終了時点まで保存。MP4 はローカル表示時のみ release（L2560-2562）。行が無い場合は「⚠ 記録なし」 | L1406-1408, L3019-3031 | ディスアーム手段（RC スイッチ / GCS / 自動）は機体設定依存 |
+| **ディスアーム**（送信機または GCS） | モータ停止（空中なら落下） | armed=True→False を検出して `running=False`（L1406-1408）。カメラ/制御ループ終了 → `comm.stop()` → `save_csv()`（L3019-3031） | CSV は終了時点まで保存。MP4 はローカル表示時のみ release（L2560-2562）。行が無い場合は「⚠ 記録なし」 | L1406-1408, L3019-3031 | ディスアーム手段（RC スイッチ / GCS / 自動）は機体設定依存。手段別の可否は §3.3 |
 | **q キー** | 変化なし（armed / GUIDED のまま）。setpoint が途絶える | `control_loop` が `running=False`（L2585）。AR-hook は終了し CSV 保存 | CSV 保存。映像は終了（MP4 はローカル表示時のみ確定） | L2585, L3019-3031 | **AR-hook は着陸・ディスアームをしない。** 空中で押すと GUIDED のまま指令が止まる。GUID_TIMEOUT の挙動は 5.1 |
 | **Ctrl+C** | 変化なし（armed / GUIDED のまま） | `KeyboardInterrupt` → finally（L3017-3031）。端末設定は `control_loop` の finally で復元（L2650-2651） | q と同じ（CSV 保存） | L3017-3031, L2650-2651 | q と同じ。空中での使用は非推奨 |
 | **RC オーバーライド**（プロポのスティック操作 / モード変更 / フェイルセーフ） | **Pixhawk が判断**する。モード変更なら GUIDED 解除と同じ。GUIDED 内のスティック介入可否は `GUID_OPTIONS` / RC 設定依存 | AR-hook は RC を読まない。HEARTBEAT のモード・armed 変化だけを見る。GUIDED のままなら setpoint を送り続ける | モードが変われば GUIDED 解除と同じ。armed が落ちればディスアームと同じく CSV 保存 | L1382-1408（観測のみ） | **Pixhawk 側設定依存**（RCx_OPTION、GUID_OPTIONS、FS_*、GUID_TIMEOUT）。AR-hook からは変更しない |
@@ -527,6 +531,121 @@ python3 bench_failsafe_check.py --offline        # 既存テストを含めて�
 `MAV_CMD_NAV_TAKEOFF(1.50 m)` が送られる**（L1404-1405, L1400-1402）。
 既定（`AR_HOOK_AUTO_TAKEOFF=0`）では自動離陸自体を行わないため、この再送は起きません。
 本確認では仕様として記録し、実機での影響（降下指令になるか）は未確認（5.2）。
+
+### 3.3 アームとディスアームの手段別可否表（Pixhawk 側の挙動）
+
+**背景**: 運用要件は「**送信機でいつでもアームを切れる（ディスアーム）ようにしておく**」こと。
+ArduPilot のソースを確認した結果、**現行パラメータのままでこの要件は満たされています**
+（送信機のアームスイッチ `RC9_OPTION=153` によるディスアームは、モード・飛行状態を問わず受け付けられる）。
+一方、**GUIDED では送信機からアームすることはできません**（設計どおり。アームは GCS から行う）。
+
+現行値の出典は [`setup_AR-hook1.py`](./setup_AR-hook1.py) の `PARAMS` です。
+
+| パラメータ | 値 | 意味 | 出典 |
+|---|---|---|---|
+| `RC9_OPTION` | **153** | `ArmDisarm`（送信機のアーム／ディスアームスイッチ） | `setup_AR-hook1.py:255` |
+| `ARMING_RUDDER` | **0** | ラダーアーミング**無効**（スティックでのアーム／ディスアームは不可） | `setup_AR-hook1.py:297` |
+| `FS_THR_ENABLE` | **3** | スロットルフェイルセーフ = Enabled always Land | `setup_AR-hook1.py:238` |
+| `GUID_OPTIONS` | **64** | bit6 のみ（`WPNavUsedForPosControl`）。**bit0（送信機からのアーム許可）は無効** | `setup_AR-hook1.py:149-155` |
+| `ARMING_SKIPCHK` | **2097070** | 実効チェックは INS と RC Channels のみ | `setup_AR-hook1.py:296` |
+
+**手段別の可否（現行設定・GUIDED 運用時）**
+
+| 手段 | 可否 | 根拠（ファイル:行） | 制約・備考 |
+|---|---|---|---|
+| **GCS アーム**（MAVLink / DDS） | **可**（GUIDED でも常に許可） | `ArduCopter/mode_guided.cpp:118-128`（`ModeGuided::allows_arming`）/ `libraries/AP_Arming/AP_Arming.h:172-174`（`method_is_GCS()` は **MAVLINK と DDS のみ** True） | 本運用のアーム手段（[手動誘導マニュアル.md](./手動誘導マニュアル.md) §4.4）。実効チェックは `ARMING_SKIPCHK=2097070` により INS と RC Channels のみ |
+| **送信機アーム**（`RC9_OPTION=153`） | **不可**（GUIDED では） | `ArduCopter/mode_guided.cpp:118-128`（**AUXSWITCH / RUDDER は `GUID_OPTIONS` bit0 が必要**）/ `setup_AR-hook1.py:155`（`GUID_OPTIONS=64` = bit6 のみ） | 実測事象の再現（§3.5）。GUIDED 以外のモードでは各モードの `allows_arming` に従う。bit0 を立てる（65）のは「選択肢」で既定にしない（§3.3.2） |
+| **GCS ディスアーム** | **可（地上のみ）／不可（飛行中）** | `ArduCopter/AP_Arming_Copter.cpp:789-810`（GCS の disarm は `!land_complete` で拒否） | 着陸後は可。**空中で GCS から切ることはできない** |
+| **送信機ディスアーム**（`RC9_OPTION=153`、アームスイッチ OFF） | **可（いつでも）** | `libraries/RC_Channel/RC_Channel.cpp:1076-1082`（`AP::arming().disarm(Method::AUXSWITCH)`）/ `AP_Arming_Copter.cpp:789-810`（制限対象は **GCS と RUDDER のみ**で AUXSWITCH は対象外） | モード・飛行状態を問わない。**空中で切るとモータ停止＝落下**。AR-hook は `✓ ディスアーム検出` で終了し CSV を保存（`AR-hook1.py:2025-2028`） |
+| **ラダーディスアーム** | **不可**（無効化されている） | `setup_AR-hook1.py:297`（`ARMING_RUDDER=0`） | `ARMING_RUDDER=2`（ArmDisarm）等にすれば可だが、本運用の既定にはしない（スティック誤操作でのアームを避ける） |
+| **緊急停止**（`RCx_OPTION=31` Motor Emergency Stop） | **任意**（現行設定では未割当） | ArduPilot `libraries/RC_Channel` の `Option::MOTOR_ESTOP`（値 **31**。行番号はこの作業環境では未確認） | 空きチャンネルへの割当は**人間が GCS で行う**（本スクリプトの既定値は変更しない）。**飛行中に使うと落下**。プロペラ無しベンチでは有効（§3.4） |
+
+- 本表の「可否」は **GUIDED でのアーム**と、**モードを問わないディスアーム**を分けて読んでください。
+  同じ「送信機アーム」でも、GUIDED では不可・他モードでは可です。
+- **AR-hook（`AR-hook1.py`）はアーム／ディスアームを送りません**（送信 API を持たない）。
+  本表はすべて「人間の操作（GCS／送信機）」に対する Pixhawk の可否です（§1.2 の前提と同じ）。
+
+#### 3.3.1 根拠の読み方（行番号と版）
+
+- `ArduCopter/` と `libraries/` は **ArduPilot 本体のソース**です（本リポジトリには含まれません）。
+  行番号は調査時点のもので、ファームの版が変わるとずれます。次のシンボルで grep してください。
+  - `ModeGuided::allows_arming`（GUIDED のアーム可否）
+  - `AP_Arming::method_is_GCS` / `method_is_scripting`（送信元の判定）
+  - `AP_Arming_Copter::disarm`（ディスアームの拒否条件）
+  - `Method::AUXSWITCH`（`RCx_OPTION=153` のアームスイッチ経路）
+  - `Option::MOTOR_ESTOP`（`RCx_OPTION=31`）
+- **本機のファーム版は未取得（NOT RUN）**です（[REAL_MACHINE_VERIFY.md](./REAL_MACHINE_VERIFY.md) §8.2）。
+  実機で確認するときは §3.5 の手順でパラメータ値と挙動を記録してください。
+- したがって本節は「**机上（ソース）で確定した設計**」であり、実機での再現確認は §3.5 の NOT RUN 項目です。
+
+#### 3.3.2 `GUID_OPTIONS` の bit0（値を 65 にする）場合 — 選択肢であり既定にしない
+
+`GUID_OPTIONS` を **65**（bit0 = 送信機からのアーム許可 + bit6）にすると、
+**GUIDED でも送信機からアームできる**ようになります。ただし本運用では**採用しません**（既定値は 64 のまま）。
+
+| 観点 | 65 にした場合 | 現行（64） |
+|---|---|---|
+| 送信機アーム（GUIDED） | 可 | 不可（GCS からアームする） |
+| 送信機ディスアーム | 可（変わらない） | 可 |
+| リスク | GUIDED 中にアームスイッチへ触れると**意図せずアーム（モータ回転）**し得る。AR-hook は armed を検出するとスペース離陸の前提が揃うため、誤操作の余裕が減る | アームの経路が GCS の 1 系統に限定される（誤操作の余地が小さい） |
+
+採用を検討する場合の条件（すべて満たすこと）:
+
+1. プロペラを外したベンチで、送信機アーム／ディスアームの両方向を確認する。
+2. アームスイッチに物理的なガード（カバー・ロック）を付ける。
+3. [手動誘導マニュアル.md](./手動誘導マニュアル.md) §2 の安全条件を再確認し、実施記録を残す。
+4. 本チェックリスト §3.5 と同じ確認を、65 の条件でもう一度行う。
+
+> **既定値の変更はしません。** `setup_AR-hook1.py` の `GUID_OPTIONS` は 64 のままです
+> （`setup_AR-hook1.py:149-155`。`--no-guid-options` は 0 に戻すオプションで、65 にする手段は用意していません）。
+
+### 3.4 任意の追加安全層: モータ緊急停止（`RCx_OPTION=31`）
+
+「いつでも止める」手段を 1 系統増やしたい場合の**任意**の設定です。**本運用の必須要件ではありません。**
+
+| 項目 | 内容 |
+|---|---|
+| パラメータ | `RCx_OPTION = 31`（Motor Emergency Stop）。`x` は**空きチャンネル**（人間が GCS で選ぶ） |
+| 割当の実施者 | **人間（GCS の Full Parameter List / 送信機の設定）**。本書はチャンネル番号を推奨しません |
+| スクリプトへの反映 | **しない**。`setup_AR-hook1.py` の既定値は変更しません（`RC7_OPTION=47` / `RC8_OPTION=48` / `RC9_OPTION=153` / `RC10_OPTION=56` / `RC11_OPTION=55` は現状のまま。`setup_AR-hook1.py:253-257`） |
+| 効果 | モータ出力の即時停止（プロペラ無しベンチでは「回っているのが止まる」ことを確認できる） |
+| 危険 | **飛行中に使うとモータが止まり落下する**。空中での用途は想定しない |
+| 復帰 | スイッチを戻しただけでは回転は再開しない見込み（ラッチ）。**再アームが必要という理解だが、実機では NOT RUN**（§3.5 #8） |
+| 既存割当との衝突 | `RC9_OPTION=153`（アームスイッチ）とは**別チャンネル**にする。同じチャンネルに 2 つの機能は設定できない |
+
+- 割当後は GCS で `RCx_OPTION` の読み戻しを行い、値 31 とチャンネル番号を記録してください（§3.5 #8）。
+- 割当てない場合、即時停止の手段は**送信機のアームスイッチ（`RC9_OPTION=153`）1 系統**です（§3.3）。
+
+### 3.5 実機での確認項目（**NOT RUN**: 実施は人間のみ）
+
+以下は**すべて未実施（NOT RUN）**です。本書では実測値を書きません。実施した人が結果を追記してください。
+プロペラを外し、機体を固定して行います（[手動誘導マニュアル.md](./手動誘導マニュアル.md) §2）。
+
+| # | 確認項目 | 期待（机上の結論） | 状態 |
+|---|---|---|---|
+| 1 | `RC9_OPTION` の読み出し | **153** | **NOT RUN** |
+| 2 | `ARMING_RUDDER` の読み出し | **0** | **NOT RUN** |
+| 3 | `FS_THR_ENABLE` の読み出し | **3**（Enabled always Land） | **NOT RUN** |
+| 4 | `GUID_OPTIONS` の読み出し | **64**（bit6 のみ。bit0 = 0） | **NOT RUN** |
+| 5 | （参考）`ARMING_SKIPCHK` の読み出し | 2097070 | **NOT RUN** |
+| 6 | **GCS で GUIDED → GCS でアーム → 送信機のアームスイッチを OFF** | `HB遷移: armed True->False ...` が出る → AR-hook が `✓ ディスアーム検出` を表示して終了し `✓ CSV保存完了` を出す（[手動誘導マニュアル.md](./手動誘導マニュアル.md) §8・§9） | **NOT RUN** |
+| 7 | 同条件で**送信機からアーム**を試す | **アームできない**（AR-hook 側は `armed False->False` のまま。GCS の Messages に拒否理由が出る想定）。**再現の記録であり不具合ではない** | **NOT RUN** |
+| 8 | （任意）緊急停止スイッチを割当てた場合の動作 | プロペラ無しベンチでモータが即停止する。戻したときの復帰手順を記録する | **NOT RUN** |
+
+パラメータの読み出しは書き込みを伴わない `--check` を使います（終了コード 0 = 一致 / 1 = 不一致 / 2 = 中止）。
+
+```bash
+cd AR-hook
+# 全項目を読み取り専用で照合（書き込みなし）
+python3 setup_AR-hook1.py --check
+# 本表の 4 項目だけを読む（--only は --check と併用可。Write はしない）
+python3 setup_AR-hook1.py --check --only RC9_OPTION,ARMING_RUDDER,FS_THR_ENABLE,GUID_OPTIONS
+```
+
+- #6 / #7 は**同じセッションで続けて行えます**（#6 のディスアームで AR-hook は終了するため、
+  #7 は AR-hook を再起動してから、または GCS の Messages だけで確認してください）。
+- #7 は「送信機からアームできない」ことの**記録**です。期待どおりの挙動であり、
+  「不具合」として修正（`GUID_OPTIONS` を 65 にする等）しないでください（§3.3.2）。
 
 ---
 
@@ -740,6 +859,9 @@ git diff -- AR-hook > ~/arhook_patches/verify-failsafe.patch
 
 （`git add -N` は新規ファイルを差分に含めるための intent-to-add です。コミットは行いません。）
 
+**本追記（§3.3〜§3.5・付録 B、2026-12-02）の退避先は `~/arhook_patches/tx-disarm-safety.patch`** です
+（対象コミットの差分は `feature/arhook-fixes` に記録済み。既存の `~/arhook_patches/*.patch` は変更していません）。
+
 ### 6.4 チェックリストの使い方
 
 1. 机上確認（1 章）はコード変更時に再確認する（行番号は関数名・定数名でも検索可能）。
@@ -775,3 +897,23 @@ git diff -- AR-hook > ~/arhook_patches/verify-failsafe.patch
 | 鮮度判定・警告 | `attitude_freshness.py` L20, L30-56, L134-155 |
 | ロスト保持/減衰 | `target_limiter.py` L204-254 |
 | クランプ/レート制限 | `target_limiter.py` L44-201 |
+| ディスアーム検出（`✓ ディスアーム検出`） | `AR-hook1.py:2025-2028`（§3.3 追記時点） |
+| パラメータ既定値（アーム/ディスアーム関連） | `setup_AR-hook1.py:155`（`GUID_OPTIONS`）, `:238`（`FS_THR_ENABLE`）, `:255`（`RC9_OPTION`）, `:296`（`ARMING_SKIPCHK`）, `:297`（`ARMING_RUDDER`） |
+
+---
+
+## 付録 B. ArduPilot 側の根拠（アーム／ディスアームの可否）
+
+§3.3 の表の出典です。**ArduPilot 本体のソース**であり、本リポジトリには含まれません。
+行番号は調査時点のもので、ファームの版が変わるとずれます（§3.3.1 のシンボルで grep してください）。
+
+| 項目 | 根拠（ファイル:行） | 内容 |
+|---|---|---|
+| GUIDED のアーム可否 | `ArduCopter/mode_guided.cpp:118-128`（`ModeGuided::allows_arming`） | **GCS（MAVLINK / DDS）と SCRIPTING は常に許可**。**送信機（AUXSWITCH / RUDDER）は `GUID_OPTIONS` の bit0 が必要** |
+| GCS の判定 | `libraries/AP_Arming/AP_Arming.h:172-174`（`method_is_GCS`） | **MAVLINK と DDS のみ** True（AUXSWITCH / RUDDER / SCRIPTING は False） |
+| ディスアームの拒否条件 | `ArduCopter/AP_Arming_Copter.cpp:789-810`（`AP_Arming_Copter::disarm`） | 制限がかかるのは **(a) GCS かつ飛行中（`!land_complete`）** と **(b) RUDDER かつ手動スロットルでないモード（= GUIDED）で飛行中** の 2 つだけ。**AUXSWITCH（アームスイッチ）のディスアームは制限されない** |
+| アームスイッチの実体 | `libraries/RC_Channel/RC_Channel.cpp:1076-1082` | `RCx_OPTION=153`（ArmDisarm）は `AP::arming().arm()` / `disarm(Method::AUXSWITCH)` を呼ぶ |
+| 緊急停止 | ArduPilot `libraries/RC_Channel` の `Option::MOTOR_ESTOP`（値 31） | モータ出力の即時停止。**行番号は未確認**（§3.4） |
+
+> 「送信機でいつでもディスアームできる」は、**AUXSWITCH のディスアームが拒否条件の対象外**であることによります。
+> 逆に **GCS からのディスアームは飛行中に拒否**されるため、空中での即時停止手段は送信機側に置く必要があります。
