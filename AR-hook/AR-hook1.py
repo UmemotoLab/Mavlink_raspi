@@ -27,7 +27,13 @@ from ar_hook_camera import (
     read_camera_frame,
 )
 from ar_hook_display import draw_marker_poses, start_camera_stream_server as serve_camera_stream
-from ar_hook_recording import write_recording
+from ar_hook_motive import (
+    GPS_PACKET,
+    LEGACY_PACKET,
+    motive_position_to_ned,
+    receive_pose_packets,
+)
+from ar_hook_recording import build_csv_row, write_recording
 from marker_pose_calibration import (
     apply_pose_offset,
     interpolate_pose,
@@ -613,11 +619,7 @@ ar_hand_attitude_world = [float('nan'), float('nan'), float('nan')]
 
 # ───── 新規追加: Motive UDP受信スレッド ─────
 import socket, struct
-MOTIVE_FORMAT = '<BiiiHffffd'  # 39バイト
-MOTIVE_GPS_FORMAT = '<BiiiHd'  # 23バイト
 MOTIVE_POSE_PORT = 15770
-MOTIVE_POSE_MAGIC = b'RBPS'
-MOTIVE_POSE_FORMAT = '<4sBiii4fd'
 # ✅ Drone Motive Position & Attitude (ID1マーカー + センサ)
 motive_drone_x = 0.0
 motive_drone_y = 0.0
@@ -991,20 +993,15 @@ def motive_udp_listener():
     while running:
         try:
             data, addr = sock.recvfrom(1024)
-            if len(data) == struct.calcsize(MOTIVE_GPS_FORMAT):
-                rigid_body_id, lat_e7, lon_e7, alt_mm, yaw_cdeg, packet_ts = struct.unpack(
-                    MOTIVE_GPS_FORMAT, data
-                )
+            if len(data) == GPS_PACKET.size:
+                rigid_body_id, lat_e7, lon_e7, alt_mm, yaw_cdeg, packet_ts = GPS_PACKET.unpack(data)
                 if rigid_body_id not in (1, 2):
                     print(
                         f"[Motive UDP] 未対応のGPS剛体IDを受信しました: "
                         f"{rigid_body_id}"
                     )
                     continue
-                lat = lat_e7 / 1e7
-                lon = lon_e7 / 1e7
-                alt = alt_mm / 1000.0
-                position = gps_to_local_xyz(lat, lon, alt)
+                position = motive_position_to_ned(lat_e7, lon_e7, alt_mm)
                 with io_lock:
                     if rigid_body_id == 1:
                         motive_drone_x, motive_drone_y, motive_drone_z = position
@@ -1021,70 +1018,28 @@ def motive_udp_listener():
                     )
                 continue
 
-            if len(data) >= 39:
-                unpacked = struct.unpack(MOTIVE_FORMAT, data[:39])
-                rigid_body_id = unpacked[0]
-                
-                # GPSからローカルNED座標に変換
-                # ✅ Motive が送る alt は REF_ALT と同じスケール（Motive固定基準点）なので、
-                #    そのまま gps_to_local_xyz() に渡せます（原点は REF で共通）。
-                lat = unpacked[1] / 1e7
-                lon = unpacked[2] / 1e7
-                alt = unpacked[3] / 1000.0
-
-                mx, my, mz = gps_to_local_xyz(lat, lon, alt)
-                
+            if len(data) >= LEGACY_PACKET.size:
+                rigid_body_id, lat_e7, lon_e7, alt_mm, yaw_cdeg, qx, qy, qz, qw, packet_ts = (
+                    LEGACY_PACKET.unpack_from(data)
+                )
+                position = motive_position_to_ned(lat_e7, lon_e7, alt_mm)
                 if rigid_body_id == 1:
-                    # ID1 legacy packet also carries its attitude.
-                    _store_motive_rigid_body_attitude(
-                        rigid_body_id, unpacked[5], unpacked[6],
-                        unpacked[7], unpacked[8]
-                    )
-                    
+                    _store_motive_rigid_body_attitude(rigid_body_id, qx, qy, qz, qw)
                     with io_lock:
-                        motive_drone_x = mx
-                        motive_drone_y = my
-                        motive_drone_z = mz
+                        motive_drone_x, motive_drone_y, motive_drone_z = position
                         motive_drone_pos_received = True
                     publish_gps_input_pose(
-                        1,
-                        (mx, my, mz),
-                        unpacked[9],
-                        yaw_rad=math.radians(unpacked[4] / 100.0),
+                        1, position, packet_ts, yaw_rad=math.radians(yaw_cdeg / 100.0),
                     )
-                        
                 elif rigid_body_id == 2:
-                    # ✅ ID2-5 = 荷物マーカー（センサなし）
-                    motive_cqx = unpacked[5]
-                    motive_cqy = unpacked[6]
-                    motive_cqz = unpacked[7]
-                    motive_cqw = unpacked[8]
-                    
                     with io_lock:
-                        motive_cargo_x = mx
-                        motive_cargo_y = my
-                        motive_cargo_z = mz
-                        motive_cargo_qx = motive_cqx
-                        motive_cargo_qy = motive_cqy
-                        motive_cargo_qz = motive_cqz
-                        motive_cargo_qw = motive_cqw
+                        motive_cargo_x, motive_cargo_y, motive_cargo_z = position
+                        motive_cargo_qx, motive_cargo_qy, motive_cargo_qz, motive_cargo_qw = qx, qy, qz, qw
                         motive_cargo_received = True
                         motive_cargo_pos_received = True
-
                 elif rigid_body_id == CAMERA_RIGID_BODY_ID:
-                    cam_qx_raw = unpacked[5]
-                    cam_qy_raw = unpacked[6]
-                    cam_qz_raw = unpacked[7]
-                    cam_qw_raw = unpacked[8]
-                    _apply_motive_camera_pose(
-                        (mx, my, mz),
-                        cam_qx_raw,
-                        cam_qy_raw,
-                        cam_qz_raw,
-                        cam_qw_raw,
-                        unpacked[9],
-                    )
-                
+                    _apply_motive_camera_pose(position, qx, qy, qz, qw, packet_ts)
+
                 # ドローンと荷物の両方の座標が揃っていれば、荷物ローカル座標系における相対位置（真値）を計算
                 with io_lock:
                     if motive_drone_pos_received and motive_cargo_received:
@@ -1120,49 +1075,9 @@ def motive_rigid_body_pose_udp_listener():
     global motive_cargo_x, motive_cargo_y, motive_cargo_z
     global motive_cargo_qx, motive_cargo_qy, motive_cargo_qz, motive_cargo_qw
     global motive_cargo_received, motive_cargo_pos_received
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.bind(('0.0.0.0', MOTIVE_POSE_PORT))
-    except OSError as exc:
-        print(f"[Motive Pose UDP] Bind failed on {MOTIVE_POSE_PORT}: {exc}")
-        sock.close()
-        return
-
-    sock.settimeout(0.5)
-    print(
-        f"[Motive Pose UDP] Receiver thread started on port {MOTIVE_POSE_PORT}"
-    )
-    packet_size = struct.calcsize(MOTIVE_POSE_FORMAT)
-    while running:
+    for packet in receive_pose_packets(MOTIVE_POSE_PORT, MOTIVE_RIGID_BODY_IDS, lambda: running):
         try:
-            data, _ = sock.recvfrom(1024)
-        except socket.timeout:
-            continue
-        except OSError as exc:
-            if running:
-                print(f"[Motive Pose UDP] Receive failed: {exc}")
-            break
-
-        if len(data) != packet_size:
-            print(
-                f"[Motive Pose UDP] Invalid packet size: "
-                f"{len(data)} (expected {packet_size})"
-            )
-            continue
-        try:
-            magic, rigid_body_id, lat_e7, lon_e7, alt_mm, qx, qy, qz, qw, timestamp = (
-                struct.unpack(MOTIVE_POSE_FORMAT, data)
-            )
-            if magic != MOTIVE_POSE_MAGIC:
-                raise ValueError("パケット識別子が一致しません")
-            if rigid_body_id not in (1, 2, CAMERA_RIGID_BODY_ID):
-                raise ValueError(f"未対応の剛体IDです: {rigid_body_id}")
-            if not all(math.isfinite(value) for value in (qx, qy, qz, qw, timestamp)):
-                raise ValueError("剛体姿勢または時刻に有限値でない値があります")
-            quat_norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-            if not math.isfinite(quat_norm) or quat_norm == 0:
-                raise ValueError("剛体姿勢クォータニオンが不正です")
+            rigid_body_id, coordinates, (qx, qy, qz, qw), timestamp, normalized_quaternion = packet
             # Motive and the camera may use different wall-clock origins.
             # Estimate their offset from packet arrival times; the minimum
             # over a rolling window limits the effect of variable UDP delay.
@@ -1173,17 +1088,7 @@ def motive_rigid_body_pose_udp_listener():
                 global motive_clock_offset_s
                 motive_clock_offset_s = min(MOTIVE_CLOCK_OFFSET_WINDOW)
             _store_motive_rigid_body_attitude(rigid_body_id, qx, qy, qz, qw)
-            lat = lat_e7 / 1e7
-            lon = lon_e7 / 1e7
-            alt = alt_mm / 1000.0
-
-            position_ned = gps_to_local_xyz(lat, lon, alt)
-            normalized_quaternion = (
-                qx / quat_norm,
-                qy / quat_norm,
-                qz / quat_norm,
-                qw / quat_norm,
-            )
+            position_ned = motive_position_to_ned(*coordinates)
             _store_motive_pose_history(
                 rigid_body_id, timestamp, position_ned, normalized_quaternion
             )
@@ -1221,8 +1126,6 @@ def motive_rigid_body_pose_udp_listener():
         except (struct.error, ValueError, OverflowError) as exc:
             print(f"[Motive Pose UDP] Invalid packet: {exc}")
 
-    sock.close()
-    print("[Motive Pose UDP] Receiver thread stopped")
 
 # ───── キー入力処理 ─────
 def get_key():
@@ -2529,7 +2432,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
         print(
             "❌ OpenCV (cv2) が見つからないため、カメラ追従を開始できません。"
             "requirements.txt をインストールしてください。"
-            "SITL の接続・送信だけを確認する場合は verify_sitl.py を使用します。"
+            "SITL の接続・送信だけを確認する場合は tests/verify_sitl.py を使用します。"
         )
         return
 
@@ -3356,67 +3259,34 @@ def record_data():
     global _coord_source_log
     while running:
         with io_lock:
-            gps = gps_now.copy()
-            tgt = target.copy()  # 機上テスト等でも追跡値を確認できるよう、Guidedモード成否に関わらず常に目標値を記録します
-            cargo_w = cargo_center_world.copy()
-            c_det = cargo_detected
-            i1_det = id1_detected
-            d_i1_c_x = dist_id1_to_cargo_x
-            d_i1_c_y = dist_id1_to_cargo_y
-            d_i1_c_z = dist_id1_to_cargo_z
-            c_cam_x = cargo_center_cam_x
-            c_cam_y = cargo_center_cam_y
-            
-            # ✅ Motiveデータのログ取得（ID1センサから）
-            m_drone_x = motive_drone_x
-            m_drone_y = motive_drone_y
-            m_drone_z = motive_drone_z
-            m_cargo_x = motive_cargo_x
-            m_cargo_y = motive_cargo_y
-            m_cargo_z = motive_cargo_z
-            m_rel_x = motive_rel_x
-            m_rel_y = motive_rel_y
-            m_rel_z = motive_rel_z
-            m_roll = motive_roll_rad
-            m_pitch = motive_pitch_rad
-            m_yaw = motive_yaw_rad
-            m_att_rcv = 1 if motive_attitude_received else 0
-            
-            # ✅ カメラ Motive データのログ取得
-            m_cam_x = motive_camera_x
-            m_cam_y = motive_camera_y
-            m_cam_z = motive_camera_z
-            m_cam_rcv = 1 if motive_camera_received else 0
-            m_cam_quaternion = (
-                motive_camera_qx,
-                motive_camera_qy,
-                motive_camera_qz,
-                motive_camera_qw,
+            positions = (gps_now.copy(), target.copy(), cargo_center_world.copy())
+            tracking = (
+                cargo_detected, id1_detected,
+                dist_id1_to_cargo_x, dist_id1_to_cargo_y, dist_id1_to_cargo_z,
+                cargo_center_cam_x, cargo_center_cam_y,
             )
-            m_cam_pose_time = motive_camera_pose_time_s
-            m_cam_rotation = R_cam_to_world.flatten().tolist()
-            coord_src = _coord_source_log
-            
-            # Pixhawk姿勢データのログ取得
-            p_roll = current_roll_rad
-            p_pitch = current_pitch_rad
-            p_yaw = current_yaw_rad
-
-            # MAVLink ATTITUDE の鮮度（CSV列追加のみ。既存列は変更しない）
-            # Attitude_Age_ms: 最終受信からの経過時間[ms]（未受信は nan）
-            # Attitude_Stale : しきい値超過または未受信なら 1
-            # 注意: 姿勢ソースが motive で Motive 姿勢を受信できている場合、この値は
-            # 参考情報であり目標計算には使われない（ATTITUDE は判定対象外）。
-            attitude_age_ms = _attitude_freshness.age_ms()
-            attitude_stale = 1 if _attitude_freshness.is_stale() else 0
-            
-            # カメラ座標系生値とMotive逆投影真値のコピー
-            c_cam_raw = cargo_cam_raw.copy()
-            h_cam_raw = hand_cam_raw.copy()
-            m_c_cam = motive_cargo_cam.copy()
-            m_h_cam = motive_hand_cam.copy()
-            ar_att_cam = ar_hand_attitude_cam.copy()
-            ar_att_world = ar_hand_attitude_world.copy()
+            motive_motion = (
+                motive_drone_x, motive_drone_y, motive_drone_z,
+                motive_cargo_x, motive_cargo_y, motive_cargo_z,
+                motive_rel_x, motive_rel_y, motive_rel_z,
+                motive_roll_rad, motive_pitch_rad, motive_yaw_rad,
+            )
+            motive_camera = (
+                (motive_camera_x, motive_camera_y, motive_camera_z),
+                motive_camera_received,
+                (motive_camera_qx, motive_camera_qy, motive_camera_qz, motive_camera_qw),
+                motive_camera_pose_time_s,
+                R_cam_to_world.flatten().tolist(),
+            )
+            coordinate_sources = (_coord_source_log, CAMERA_ORIENTATION_SOURCE)
+            pixhawk_attitude = (current_roll_rad, current_pitch_rad, current_yaw_rad)
+            attitude_freshness = (_attitude_freshness.age_ms(), _attitude_freshness.is_stale())
+            camera_measurements = (
+                cargo_cam_raw.copy(), hand_cam_raw.copy(),
+                motive_cargo_cam.copy(), motive_hand_cam.copy(),
+                ar_hand_attitude_cam.copy(), ar_hand_attitude_world.copy(),
+            )
+            motive_attitude_available = motive_attitude_received
             motive_pose_log = [
                 component
                 for rigid_body_id in MOTIVE_RIGID_BODY_IDS
@@ -3456,74 +3326,30 @@ def record_data():
                 )
             ]
 
-            # ✅ 目標のクランプ・レート制限の作動状況
-            tgt_lim = target_limit_log
-            tgt_des_x, tgt_des_y, tgt_des_z = tgt_lim['desired']
-            tgt_rate = 1 if tgt_lim['rate_active'] else 0
-            tgt_xy_clamp = 1 if tgt_lim['xy_clamp_active'] else 0
-            tgt_z_up = 1 if tgt_lim['z_clamp_up_active'] else 0
-            tgt_z_down = 1 if tgt_lim['z_clamp_down_active'] else 0
-            tgt_invalid = 1 if tgt_lim['invalid'] else 0
-            tgt_hold = 1 if tgt_lim['hold_active'] else 0
-            tgt_hold_t = tgt_lim['hold_elapsed_s']
-            tgt_decay = 1 if tgt_lim['decay_active'] else 0
-            tgt_src = tgt_lim['source']
+            target_limits = target_limit_log.copy()
+            auto_start = (auto_start_phase, auto_start_elapsed_s, auto_start_dist_m)
 
-            # ✅ 新規追加：離陸後の自動移動（末尾 3 列）
-            # 無効時は Auto_Start_Phase=DISABLED、elapsed=0、dist=nan。
-            auto_phase = auto_start_phase
-            auto_elapsed = auto_start_elapsed_s
-            auto_dist = auto_start_dist_m
-
-        data_records.append([
-            time.time(), 
-            gps['x'], gps['y'], gps['z'], 
-            tgt['x'], tgt['y'], tgt['z'],
-            cargo_w['x'], cargo_w['y'], cargo_w['z'],
-            1 if c_det else 0,
-            1 if i1_det else 0,
-            d_i1_c_x,
-            d_i1_c_y,
-            d_i1_c_z,
-            c_cam_x,
-            c_cam_y,
-            # ✅ Motive ID1センサ データ
-            m_drone_x, m_drone_y, m_drone_z,
-            m_cargo_x, m_cargo_y, m_cargo_z,
-            m_rel_x, m_rel_y, m_rel_z,
-            m_roll, m_pitch, m_yaw,
-            # ✅ カメラ Motive データ
-            m_cam_x, m_cam_y, m_cam_z,
-            m_cam_rcv,
-            *m_cam_quaternion,
-            m_cam_pose_time,
-            *m_cam_rotation,
-            coord_src, CAMERA_ORIENTATION_SOURCE,
-            # Pixhawk姿勢 カラム
-            p_roll, p_pitch, p_yaw,
-            # ✅ 新規追加：カメラ座標系 生データとMotive逆投影真値
-            c_cam_raw[0], c_cam_raw[1], c_cam_raw[2],
-            h_cam_raw[0], h_cam_raw[1], h_cam_raw[2],
-            m_c_cam[0], m_c_cam[1], m_c_cam[2],
-            m_h_cam[0], m_h_cam[1], m_h_cam[2],
-            ar_att_cam[0], ar_att_cam[1], ar_att_cam[2],
-            ar_att_world[0], ar_att_world[1], ar_att_world[2],
-            m_att_rcv,
-            *motive_pose_log,
-            *motive_pose_calibration_log,
-            *ar_pose_log_values,
-            *ar_pose_pre_offset_log_values,
-            # ✅ 新規追加：MAVLink ATTITUDE の鮮度（既存列は変更しない）
-            attitude_age_ms,
-            attitude_stale,
-            # ✅ 新規追加：目標のクランプ・レート制限の作動状況（末尾に追加）
-            tgt_des_x, tgt_des_y, tgt_des_z,
-            tgt_rate, tgt_xy_clamp, tgt_z_up, tgt_z_down,
-            tgt_invalid, tgt_hold, tgt_hold_t, tgt_decay, tgt_src,
-            # ✅ 新規追加：離陸後の自動移動（末尾に追加。既存列は変更しない）
-            auto_phase, auto_elapsed, auto_dist,
-        ])
+        data_records.append(build_csv_row(
+            timestamp=time.time(),
+            positions=positions,
+            tracking=tracking,
+            motive_motion=motive_motion,
+            motive_camera=motive_camera,
+            coordinate_sources=coordinate_sources,
+            pixhawk_attitude=pixhawk_attitude,
+            camera_measurements=camera_measurements,
+            motive_attitude_available=motive_attitude_available,
+            marker_poses=(
+                motive_pose_log, motive_pose_calibration_log,
+                ar_pose_log_values, ar_pose_pre_offset_log_values,
+            ),
+            attitude_freshness=attitude_freshness,
+            target_limits=target_limits,
+            auto_start=auto_start,
+        ))
         time.sleep(1 / AR_LOG_HZ)
+
+
 def save_csv():
     write_recording(CSV_DIR, data_records, MOTIVE_RIGID_BODY_IDS)
 

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """mavlink_comm.py — AR-hook の MAVLink 通信部（第 1 段階モジュール）。
 
-設計は AR-hook/ARCHITECTURE.md の「2.2 MAVLink 通信部」を参照してください。
+設計は AR-hook/docs/ARCHITECTURE.md の「2.2 MAVLink 通信部」を参照してください。
 
 責務:
   - シリアル（または UDP）接続を 1 回だけ開く唯一の所有者になる。

@@ -118,6 +118,47 @@ def csv_header(motive_rigid_body_ids):
     ]
 
 
+def build_csv_row(
+    *, timestamp, positions, tracking, motive_motion, motive_camera,
+    coordinate_sources, pixhawk_attitude, camera_measurements,
+    motive_attitude_available, marker_poses, attitude_freshness,
+    target_limits, auto_start,
+):
+    """取得済みの状態を csv_header() と同じ順序で 1 行にまとめる。"""
+    gps, target, cargo = positions
+    cargo_detected, hand_detected, *tracking_measurements = tracking
+    camera_position, camera_received, camera_quaternion, camera_time, camera_rotation = motive_camera
+    attitude_age_ms, attitude_stale = attitude_freshness
+    return [
+        timestamp,
+        gps["x"], gps["y"], gps["z"],
+        target["x"], target["y"], target["z"],
+        cargo["x"], cargo["y"], cargo["z"],
+        int(bool(cargo_detected)), int(bool(hand_detected)),
+        *tracking_measurements,
+        *motive_motion,
+        *camera_position, int(bool(camera_received)),
+        *camera_quaternion, camera_time, *camera_rotation,
+        *coordinate_sources,
+        *pixhawk_attitude,
+        *(value for measurement in camera_measurements for value in measurement[:3]),
+        int(bool(motive_attitude_available)),
+        *(value for pose in marker_poses for value in pose),
+        attitude_age_ms, int(bool(attitude_stale)),
+        *target_limits["desired"],
+        int(bool(target_limits["rate_active"])),
+        int(bool(target_limits["xy_clamp_active"])),
+        int(bool(target_limits["z_clamp_up_active"])),
+        int(bool(target_limits["z_clamp_down_active"])),
+        int(bool(target_limits["invalid"])),
+        int(bool(target_limits["hold_active"])),
+        target_limits["hold_elapsed_s"],
+        int(bool(target_limits["decay_active"])),
+        target_limits["source"],
+        *auto_start,
+    ]
+
+
 def write_recording(csv_dir, data_records, motive_rigid_body_ids):
     if not data_records:
         print("⚠ 記録なし")
