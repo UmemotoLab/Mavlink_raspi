@@ -198,10 +198,9 @@ params_to_set = {
     # PSC_NE_VEL_P: 6.0 -> 4.0 (Loiter ロール方向ハンチング対策)
     #   4.0 は 7508472 で使われていた値に戻したもの。
     #   PSC_NE_POS_P=4.0 だけではロール方向のハンチングが残ったため、速度ループPも下げて解決。
-    # --- 以下 2 値（PSC_NE_POS_P=4.0 / PSC_NE_VEL_P=4.0）の組み合わせで Loiter 安定を実機確認済み。
-    #     PSC_NE_VEL_I/D は変更せず現状維持で安定している。
+    # 以前の Loiter 確認では位置 P と速度 P に 4.0 を使用。今回の調整後は速度 P が 5.0。
     'PSC_NE_POS_P': (4.0, 'AP_Float', '水平位置制御P（旧PSC_POSXY_P / 安定版775a238の値）'),
-    'PSC_NE_VEL_P': (4.0, 'AP_Float', '水平速度制御P（旧PSC_VELXY_P / 6.0から低減、Loiter安定確認済み）'),
+    'PSC_NE_VEL_P': (5.0, 'AP_Float', '水平速度制御P（旧PSC_VELXY_P / Direct Phase 調整値）'),
     'PSC_NE_VEL_I': (2.5, 'AP_Float', '水平速度制御I（旧PSC_VELXY_I）'),
     'PSC_NE_VEL_D': (1.0, 'AP_Float', '水平速度制御D（旧PSC_VELXY_D）'),
 
@@ -212,12 +211,13 @@ params_to_set = {
     #   代わりに水平速度ループ PSC_NE_VEL_P を 6.0 -> 4.0 に下げたところ Loiter が安定した。
     #   ピッチ (ATC_RAT_PIT_P=0.05) は当初から振動がなく変更していない。
     #   なお RLL=0.04 / PIT=0.05 の非対称は意図したものではなく現状は未解決の課題として残る。
-    'ATC_RAT_RLL_P': (0.04, 'AP_Float', 'Roll P'),
-    'ATC_RAT_RLL_I': (0.05, 'AP_Float', 'Roll I'),
-    'ATC_RAT_RLL_D': (0.0012, 'AP_Float', 'Roll D'),
-    'ATC_RAT_PIT_P': (0.05, 'AP_Float', 'Pitch P'),
-    'ATC_RAT_PIT_I': (0.05, 'AP_Float', 'Pitch I'),
-    'ATC_RAT_PIT_D': (0.0012, 'AP_Float', 'Pitch D'),
+    # 2026-11-29 の調整値。ロール D が 0.004 のときは振動が出た。
+    'ATC_RAT_RLL_P': (0.07, 'AP_Float', 'Roll P'),
+    'ATC_RAT_RLL_I': (0.07, 'AP_Float', 'Roll I'),
+    'ATC_RAT_RLL_D': (0.003, 'AP_Float', 'Roll D'),
+    'ATC_RAT_PIT_P': (0.07, 'AP_Float', 'Pitch P'),
+    'ATC_RAT_PIT_I': (0.07, 'AP_Float', 'Pitch I'),
+    'ATC_RAT_PIT_D': (0.003, 'AP_Float', 'Pitch D'),
     'ATC_RAT_YAW_P': (0.2, 'AP_Float', 'Yaw P'),
     'ATC_RAT_YAW_I': (0.02, 'AP_Float', 'Yaw I'),
 
@@ -229,8 +229,8 @@ params_to_set = {
     # === AP_Observer コア制御パラメータ ===
     'OBS_CORR_GAIN':    (0.3, 'AP_Float', '外力推定に基づく姿勢補正ゲイン（現ファーム値; Observer4の0.3は別途フライト調整で判断）'),
     'OBS_MAX_CORR_ANG': (0.5, 'AP_Float', 'ロールおよびピッチの最大姿勢補正角 [rad]'),
-    'OBS_PHASE_RLL':    (-15.0, 'AP_Float', 'ロール軸高調波力推定の位相進み [deg]（direct-phase用初期値）'),
-    'OBS_PHASE_PIT':    (-15.0, 'AP_Float', 'ピッチ軸高調波力推定の位相進み [deg]（direct-phase用初期値）'),
+    'OBS_PHASE_RLL':    (0.0, 'AP_Float', 'ロール軸高調波力推定の位相進み [deg]（direct-phase用初期値）'),
+    'OBS_PHASE_PIT':    (0.0, 'AP_Float', 'ピッチ軸高調波力推定の位相進み [deg]（direct-phase用初期値）'),
 
     # === EKF プロセス/観測ノイズ ===
     'OBS_EKF_Q_D':      (9.5367432e-12, 'AP_Float', '外乱状態 d のプロセスノイズ分散（現ファームスケール; live値）'),

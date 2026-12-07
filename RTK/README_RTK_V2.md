@@ -4,7 +4,8 @@
 
 | ファイル | 役割 |
 |---|---|
-| `setup_RTK_V2.py` | ekf-V2対応の全ArduPilot設定ツール（本命） |
+| `setup_RTK_V2.py` | ekf-V2 対応の基本プロファイル |
+| `setup_RTK_V2.5.py` | Direct Phase 対応の調整済み RTK プロファイル |
 | `test_rtk_v2_params.py` | ハードウェア不要のfocused test（17項目） |
 | `mavlink_bridge.py` | rover側: Windows基地局TCP:2101 → MAVLink `GPS_RTCM_DATA` → Pixhawk |
 | `verify_rtcm_tcp.py` | rover側: 基地局TCPのRTCM3タイプ検証 |
@@ -20,6 +21,14 @@ rover側の詳細は `README_RTK_ROVER.md` を参照してください。Windows
 観測・Fixed登録・RTCM配信（`observe_static_windows.py` /
 `register_fixed_windows.py` / `broadcast_rtcm_windows.py`）はPi側には置かず、
 Piから基地局を再設定しません。
+
+## 調整済みプロファイル
+
+`setup_RTK_V2.5.py` は `main` の `47bd70f`、`9cfc710`、`c13a236` を含む
+版です。Direct Phase の補正ゲイン・位相初期値・周波数初期値と、
+パイロット上昇速度・垂直速度 D の調整が含まれます。Observer Direct Phase の
+水平速度 P とロール・ピッチ PID の調整は
+`observer-direct-phase/setup_EKF_Observer5_direct_phase.py` にあります。
 
 ## setup_RTK_V2.py
 
