@@ -293,14 +293,17 @@ def test_csv_has_limit_columns_at_tail():
         "Target_Lost_Decay_Active",
         "Target_Update_Source",
     )
+    from ar_hook_recording import csv_header
+
+    header = csv_header((1, 2, 3))
     for column in new_columns:
-        assert f"'{column}'" in src, f"CSVヘッダーに {column} が無い"
+        assert column in header, f"CSVヘッダーに {column} が無い"
 
     # 既存カラムは変更せず、新規カラムを末尾に追加している
-    existing_tail = src.index("f'AR_{name}_PreOffset_QW_NED'")
-    new_head = src.index("'Target_Desired_X_m'")
+    existing_tail = header.index("AR_Cargo_PreOffset_QW_NED")
+    new_head = header.index("Target_Desired_X_m")
     assert existing_tail < new_head, "新規カラムは既存カラムの後ろに追加する"
-    assert src.index("'Target_Drone_X_m'") < new_head
+    assert header.index("Target_Drone_X_m") < new_head
 
     # データ行にも同じ順序で追記している
     assert "tgt_des_x, tgt_des_y, tgt_des_z," in src
@@ -317,9 +320,6 @@ def _extract_list_source(src, start_marker, end_marker):
 def test_csv_header_and_row_lengths_match():
     """CSV ヘッダーとデータ行の要素数が一致すること（列追加の取りこぼし防止）。"""
     src = _read_ar_hook()
-    header_source = _extract_list_source(
-        src, "writer.writerow([", "\n        ])\n        writer.writerows"
-    )
     row_source = _extract_list_source(
         src, "data_records.append([", "\n        ])\n        time.sleep(1 / AR_LOG_HZ)"
     )
@@ -328,9 +328,9 @@ def test_csv_header_and_row_lengths_match():
         def __missing__(self, key):
             return 0
 
-    header_locals = _Dummy()
-    header_locals["MOTIVE_RIGID_BODY_IDS"] = (1, 2, 3)
-    header = eval("[" + header_source + "]", {"__builtins__": {}}, header_locals)
+    from ar_hook_recording import csv_header
+
+    header = csv_header((1, 2, 3))
 
     row_locals = _Dummy()
     row_locals.update({

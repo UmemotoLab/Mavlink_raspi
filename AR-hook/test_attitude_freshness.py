@@ -228,11 +228,9 @@ def test_message_intervals_in_source():
 
 def test_csv_appends_only_freshness_columns():
     tree = _load_ar_hook_ast()
-    header = _last_list_elements(tree, "writerow")
-    assert header is not None, "writer.writerow([...]) が見つからない"
-    header_names = [
-        element.value for element in header if isinstance(element, ast.Constant)
-    ]
+    from ar_hook_recording import csv_header
+
+    header_names = csv_header((1, 2, 3))
     # 3aaa930（クランプ・レート制限）が末尾に 12 列追加するため、Attitude の 2 列は
     # その直前に連続して並ぶ（既存列の削除・改名はせず、追加順に並べている）。
     target_head = header_names.index("Target_Desired_X_m")

@@ -24,7 +24,6 @@
 """
 import argparse
 import csv
-import functools
 import importlib
 import json
 import os
@@ -39,12 +38,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from ar_hook_recording import csv_header  # noqa: E402
+
 import make_dummy_csv  # noqa: E402
 
-AR_HOOK = HERE / "AR-hook1.py"
 SCHEMA_DOC = HERE / "CSV_SCHEMA.md"
 COLUMN_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
-MAX_HEADER_LINE_LENGTH = 20_000
 
 # 追加タスクが足した列（CSV_SCHEMA.md 4 章と同じ並び）
 ADDED_COLUMNS = (
@@ -156,31 +155,9 @@ def _require(module_name):
         raise unittest.SkipTest(f"{module_name} が無いため SKIP ({exc})")
 
 
-@functools.lru_cache(maxsize=1)
 def ar_hook_header():
-    """AR-hook1.py の save_csv() から CSV ヘッダーのリストを取り出す。
-
-    test_target_limiter.py の test_csv_header_and_row_lengths_match と同じ方法で、
-    文字列を eval して列名の並びだけを取り出します（AR-hook1.py の import は
-    cv2 / pymavlink が必要なため行いません）。
-    """
-    source = AR_HOOK.read_text(encoding="utf-8")
-    start_marker = "writer.writerow(["
-    end_marker = "\n        ])\n        writer.writerows"
-    start = source.index(start_marker) + len(start_marker)
-    end = source.index(end_marker, start)
-    header_source = source[start:end]
-    assert len(header_source) < MAX_HEADER_LINE_LENGTH
-
-    class _Dummy(dict):
-        def __missing__(self, key):
-            return 0
-
-    scope = _Dummy()
-    scope["MOTIVE_RIGID_BODY_IDS"] = (
-        1, 2, make_dummy_csv.CAMERA_RIGID_BODY_ID
-    )
-    return eval("[" + header_source + "]", {"__builtins__": {}}, scope)
+    """現行の CSV ライターと同じ列定義を取得する。"""
+    return csv_header((1, 2, make_dummy_csv.CAMERA_RIGID_BODY_ID))
 
 
 def schema_doc_columns():

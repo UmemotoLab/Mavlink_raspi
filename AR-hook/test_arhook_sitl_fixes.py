@@ -247,10 +247,7 @@ def test_aruco_ids_works_without_numpy():
     assert module.aruco_ids_to_list(_FakeArray([[4], [9]])) == [4, 9]
 
     # ヘルパの本体に numpy の API 参照が無いこと（numpy 不在でも動く根拠）
-    src = AR_HOOK.read_text(encoding="utf-8")
-    helper_src = src[
-        src.index("def _flatten_aruco_ids("):src.index("# ───── 状態監視スレッド")
-    ]
+    helper_src = (HERE / "ar_hook_aruco.py").read_text(encoding="utf-8")
     assert "np." not in helper_src
     assert "import numpy" not in helper_src
 

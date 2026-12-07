@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import os,sys,select,time,math,threading,termios,tty,csv,datetime,signal,argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os,sys,select,time,math,threading,termios,tty,datetime,signal,argparse
 from pathlib import Path
 from bisect import bisect_right
 from collections import deque
@@ -14,6 +13,21 @@ try:
 except ImportError:  # pragma: no cover - カメラ無し環境向け
     cv2 = None
     aruco = None
+from ar_hook_aruco import (
+    ARUCO_API_DETECTOR,
+    ARUCO_API_LEGACY,
+    _aruco_normalize_detection,
+    aruco_create_detector_params as _create_detector_params,
+    aruco_ids_to_list,
+    build_aruco_detector as _build_aruco_detector,
+)
+from ar_hook_camera import (
+    load_camera_calibration,
+    open_camera,
+    read_camera_frame,
+)
+from ar_hook_display import draw_marker_poses, start_camera_stream_server as serve_camera_stream
+from ar_hook_recording import write_recording
 from marker_pose_calibration import (
     apply_pose_offset,
     interpolate_pose,
@@ -900,13 +914,6 @@ def _camera_pose_at_frame_time(frame_timestamp_s):
         else sample_times[max(0, min(insertion, len(sample_times) - 1))]
     )
     return rotation, position_ned, pose_timestamp_s
-
-
-def _camera_sensor_timestamp_to_unix(sensor_timestamp_ns):
-    sensor_timestamp_s = float(sensor_timestamp_ns) / 1_000_000_000.0
-    if not math.isfinite(sensor_timestamp_s) or sensor_timestamp_s < 0:
-        raise ValueError("Picamera2 SensorTimestamp is invalid")
-    return sensor_timestamp_s + time.time() - time.monotonic()
 
 
 def _apply_motive_camera_pose(position_ned, qx, qy, qz, qw, timestamp):
@@ -1810,155 +1817,13 @@ def estimate_square_center_from_marker(corner, marker_id, marker_size, camera_ma
     )
     return center
 
-# ───── ArUco 検出 ID の取り出し（OpenCV 4.x / 5.x 共通） ─────
-def _flatten_aruco_ids(values):
-    """ArUco の ids を入れ子の深さに依存せず平坦化する（numpy 非依存）。
-
-    `cv2.aruco.detectMarkers()` の ids は OpenCV 4.x では (N, 1)、
-    5.x では (N,) 形状の ndarray で返る。ndarray の `tolist()` と
-    反復だけを使うため、numpy が無い環境（list/tuple を渡す場合）でも動く。
-    """
-    if values is None:
-        return []
-    # numpy 配列は tolist() で list へ落としてから再帰的に平坦化する。
-    # tolist を持たない型（list / tuple / int など）はそのまま扱う。
-    tolist = getattr(values, "tolist", None)
-    if callable(tolist):
-        try:
-            values = tolist()
-        except Exception:
-            # tolist の実装差で失敗しても反復で読めるので続行する
-            pass
-    if isinstance(values, (list, tuple)):
-        flat = []
-        for value in values:
-            flat.extend(_flatten_aruco_ids(value))
-        return flat
-    return [values]
-
-
-def aruco_ids_to_list(ids):
-    """ArUco の検出 ID を int のリストにして返す（形状非依存）。
-
-    対応する形状:
-      * (N, 1) … OpenCV 4.x（例: [[1], [2]]）
-      * (N,)   … OpenCV 5.x（例: [1, 2]）
-      * None   … 未検出
-      * 空配列 … 0 件検出
-    いずれも例外を出さず、未検出・0 件は [] を返す。
-    旧実装は ids を 2 次元前提で添字参照していたため、(N,) 形状で
-    IndexError になった。ids の参照はこの関数に集約する。
-    """
-    result = []
-    for value in _flatten_aruco_ids(ids):
-        try:
-            result.append(int(value))
-        except (TypeError, ValueError, OverflowError):
-            # 数値に変換できない要素は無視する（記録・追従を止めない）
-            continue
-    return result
-
-# ───── ArUco 検出 API の互換層（OpenCV 4.6 / 4.7+ / 5.x 共通） ─────
-# 理由: 実機 Raspberry Pi 5 / Debian 12 の `sudo apt install python3-opencv` は
-#   OpenCV 4.6 系で、4.7 で追加された `cv2.aruco.ArucoDetector` と
-#   `cv2.aruco.DetectorParameters()` が存在しません（実測:
-#   hasattr(cv2.aruco, "ArucoDetector") は False）。4.6 では
-#   `aruco.detectMarkers(img, dictionary, parameters=...)` と
-#   `aruco.DetectorParameters_create()` を使います。
-#   旧実装は `aruco.ArucoDetector(dictionary, params)` を直接生成していたため、
-#   カメラ復旧後の追跡ループで AttributeError になっていました。
-#   バージョン差の吸収はこの 1 箇所に集約し、呼び出し側は常に
-#   `(corners, ids, rejected)` を受け取ります（ids は aruco_ids_to_list() へ）。
-ARUCO_API_DETECTOR = "ArucoDetector (OpenCV 4.7+)"
-ARUCO_API_LEGACY = "detectMarkers (OpenCV 4.6 互換)"
-
-
 def aruco_create_detector_params(aruco_module=None):
-    """ArUco の検出パラメータを生成する（4.7+ / 4.6 両対応）。
-
-    `aruco.DetectorParameters()` が使えればそれを使い、無ければ
-    4.6 の `aruco.DetectorParameters_create()` にフォールバックします。
-    戻り値は (params, 生成に使った API 名)。どちらも無ければ AttributeError。
-    """
-    module = aruco if aruco_module is None else aruco_module
-    factory = getattr(module, "DetectorParameters", None)
-    if callable(factory):
-        return factory(), "DetectorParameters"
-    legacy_factory = getattr(module, "DetectorParameters_create", None)
-    if callable(legacy_factory):
-        return legacy_factory(), "DetectorParameters_create"
-    raise AttributeError(
-        "ArUco のパラメータ生成 API（DetectorParameters / "
-        "DetectorParameters_create）が見つかりません"
-    )
-
-
-def _aruco_normalize_detection(result):
-    """ArUco の検出結果を常に (corners, ids, rejected) の 3 要素へ正規化する。
-
-    4.7+ の ArucoDetector.detectMarkers() も 4.6 の aruco.detectMarkers() も
-    3 要素を返しますが、実装差で 2 要素（corners, ids）の場合も例外にせず
-    rejected を空リストで補います。
-    """
-    if result is None:
-        return [], None, []
-    try:
-        corners, ids, rejected = result
-    except (TypeError, ValueError):
-        try:
-            corners, ids = result
-        except (TypeError, ValueError):
-            raise TypeError(
-                "ArUco の検出結果を (corners, ids, rejected) として解釈できません"
-            )
-        rejected = []
-    return corners, ids, rejected
+    return _create_detector_params(aruco if aruco_module is None else aruco_module)
 
 
 def build_aruco_detector(aruco_module=None):
-    """ArUco の辞書・パラメータ・検出関数を組み立てる（OpenCV 4.6 / 4.7+ 両対応）。
+    return _build_aruco_detector(aruco if aruco_module is None else aruco_module)
 
-    戻り値: (detect, params, dictionary, api_label)
-      detect(img) -> (corners, ids, rejected)
-
-    * 辞書は両 API 共通の `getPredefinedDictionary(DICT_4X4_50)` を使う。
-    * `ArucoDetector` があれば `ArucoDetector(dictionary, params).detectMarkers(img)`、
-      無ければ `aruco.detectMarkers(img, dictionary, parameters=params)` を使う。
-    * corner refinement の設定値は従来と同じ（既定値を変えない）。
-    """
-    module = aruco if aruco_module is None else aruco_module
-    if module is None:
-        raise RuntimeError("cv2.aruco が利用できません（OpenCV 未導入の環境）")
-
-    dictionary = module.getPredefinedDictionary(module.DICT_4X4_50)
-    params, _params_api = aruco_create_detector_params(module)
-    # 既存の corner refinement 設定（しきい値・既定値）は変更しない。
-    params.cornerRefinementMethod = module.CORNER_REFINE_SUBPIX
-    params.cornerRefinementWinSize = 5
-    params.cornerRefinementMaxIterations = 30
-    params.cornerRefinementMinAccuracy = 0.1
-
-    detector_factory = getattr(module, "ArucoDetector", None)
-    if callable(detector_factory):
-        detector = detector_factory(dictionary, params)
-
-        def detect(image):
-            return _aruco_normalize_detection(detector.detectMarkers(image))
-
-        return detect, params, dictionary, ARUCO_API_DETECTOR
-
-    legacy_detect = getattr(module, "detectMarkers", None)
-    if not callable(legacy_detect):
-        raise AttributeError(
-            "ArUco の検出 API（ArucoDetector / detectMarkers）が見つかりません"
-        )
-
-    def detect(image):
-        return _aruco_normalize_detection(
-            legacy_detect(image, dictionary, parameters=params)
-        )
-
-    return detect, params, dictionary, ARUCO_API_LEGACY
 
 # ───── 状態監視スレッド ─────
 # ATTITUDE を 40Hz 要求で受けるため、監視ループは 5ms 周期（200Hz）で回す。
@@ -2117,57 +1982,11 @@ def monitor_vehicle(comm):
         time.sleep(MAVLINK_POLL_INTERVAL_S)
 # ───── バックグラウンド・カメラ追跡スレッド ─────
 def start_camera_stream_server(port=CAMERA_STREAM_PORT):
-    """Serve the latest annotated camera frame on loopback for SSH tunneling."""
-    class CameraStreamHandler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path == "/":
-                page = (
-                    "<!doctype html><html><head><meta charset='utf-8'>"
-                    "<title>AR-hook camera</title></head><body style='margin:0;background:#111'>"
-                    "<img src='/stream.mjpg' style='width:100%;height:auto'>"
-                    "</body></html>"
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(page)))
-                self.end_headers()
-                self.wfile.write(page)
-                return
-            if self.path != "/stream.mjpg":
-                self.send_error(404)
-                return
+    def latest_frame():
+        with _camera_stream_lock:
+            return _camera_stream_jpeg
 
-            self.send_response(200)
-            self.send_header(
-                "Content-Type", "multipart/x-mixed-replace; boundary=frame"
-            )
-            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-            self.end_headers()
-            try:
-                while running:
-                    with _camera_stream_lock:
-                        frame = _camera_stream_jpeg
-                    if frame is None:
-                        time.sleep(0.05)
-                        continue
-                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n")
-                    self.wfile.write(
-                        f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii")
-                    )
-                    self.wfile.write(frame)
-                    self.wfile.write(b"\r\n")
-                    self.wfile.flush()
-                    time.sleep(0.08)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
-
-        def log_message(self, format, *args):
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", int(port)), CameraStreamHandler)
-    server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+    return serve_camera_stream(port, lambda: running, latest_frame)
 
 
 # ───── 目標更新のクランプ・レート制限（唯一の更新入口） ─────
@@ -2566,6 +2385,135 @@ def _run_no_camera_wait_loop():
         time.sleep(0.1)
 
 
+def match_camera_pose(detected_ids, frame_timestamp_s, last_camera_pose_match_warning):
+    """検出フレームに対応するカメラの NED 姿勢を求める。"""
+    needs_world_pose = any(
+        marker_id == ID_CENTER_MARKER
+        or marker_id in SQUARE_MARKER_IDS
+        for marker_id in detected_ids
+    )
+    frame_camera_pose = None
+    if needs_world_pose:
+        with io_lock:
+            clock_offset_s = motive_clock_offset_s
+        motive_frame_timestamp_s = (
+            frame_timestamp_s - clock_offset_s
+            if math.isfinite(clock_offset_s)
+            else frame_timestamp_s
+        )
+        if CAMERA_ORIENTATION_SOURCE == "motive":
+            match_deadline = time.monotonic() + MOTIVE_POSE_MATCH_WAIT_S
+            while True:
+                frame_camera_pose = _camera_pose_at_frame_time(
+                    motive_frame_timestamp_s
+                )
+                if (
+                    frame_camera_pose is not None
+                    or time.monotonic() >= match_deadline
+                ):
+                    break
+                time.sleep(0.002)
+        else:
+            R_imu_camera_to_ned = _active_camera_to_ned_rotation()
+            with io_lock:
+                vehicle_position_ned = np.array(
+                    [gps_now['x'], gps_now['y'], gps_now['z']],
+                    dtype=np.float32,
+                )
+            camera_position_ned = (
+                vehicle_position_ned
+                + R_imu_camera_to_ned @ _selected_camera_optical_offset()
+            )
+            frame_camera_pose = (
+                R_imu_camera_to_ned,
+                camera_position_ned,
+                motive_frame_timestamp_s,
+            )
+
+        if (
+            frame_camera_pose is None
+            and time.monotonic() - last_camera_pose_match_warning >= 5.0
+        ):
+            with io_lock:
+                camera_history = list(
+                    motive_rigid_body_pose_history[
+                        CAMERA_RIGID_BODY_ID
+                    ]
+                )
+            oldest_camera_timestamp = (
+                camera_history[0][0]
+                if camera_history
+                else float("nan")
+            )
+            latest_camera_timestamp = (
+                camera_history[-1][0]
+                if camera_history
+                else float("nan")
+            )
+            print(
+                "⚠ 撮影時刻に対応するMotive RB3姿勢を補間できません。"
+                f"frame={frame_timestamp_s:.6f}s, "
+                f"RB3履歴=[{oldest_camera_timestamp:.6f}, "
+                f"{latest_camera_timestamp:.6f}]s, "
+                f"待機={MOTIVE_POSE_MATCH_WAIT_S * 1000:.0f}ms, "
+                f"許容サンプル間隔="
+                f"{MOTIVE_POSE_INTERPOLATION_MAX_GAP_S:.3f}s。"
+                "このフレームのAR NED姿勢はCSVに記録されません。"
+                "時計同期とMotiveカメラ剛体の受信を確認してください。"
+            )
+            last_camera_pose_match_warning = time.monotonic()
+    return frame_camera_pose, last_camera_pose_match_warning
+
+
+def estimate_detected_marker_poses(corners, detected_ids, camera_matrix, distortion_coeff):
+    """同じフレームの ID1 と荷物マーカーのカメラ座標姿勢を推定する。"""
+    id1_cam = id1_rvec_cam = cargo_pose = None
+    obj_points = []
+    img_points = []
+    # ids の参照は aruco_ids_to_list() に集約する。
+    # 旧実装は 2 次元前提の添字参照だったため、OpenCV 5.x の
+    # (N,) 形状で IndexError になった（SITL_RESULT.md 10 章 実行 2）。
+    # detected_ids には従来どおり append するため、反復はコピーで行う。
+    for marker_id, corner in zip(list(detected_ids), corners):
+        detected_ids.append(marker_id)
+        # ID2-5: 荷物の頂点として中心を推定
+        if marker_id in MARKER_CENTER_OFFSETS:
+            O_id = MARKER_CENTER_OFFSETS[marker_id]
+            # 各マーカーの4頂点の3D座標（荷物座標系）
+            corners_3d = np.array([
+                [O_id[0] - MARKER_SIZE / 2, O_id[1] + MARKER_SIZE / 2, 0.0],
+                [O_id[0] + MARKER_SIZE / 2, O_id[1] + MARKER_SIZE / 2, 0.0],
+                [O_id[0] + MARKER_SIZE / 2, O_id[1] - MARKER_SIZE / 2, 0.0],
+                [O_id[0] - MARKER_SIZE / 2, O_id[1] - MARKER_SIZE / 2, 0.0],
+            ], dtype=np.float32)
+            obj_points.append(corners_3d)
+            img_points.append(corner.reshape(4, 2))
+        # ID1: ドローン側マーカー（補正用）
+        elif marker_id == ID_CENTER_MARKER:
+            id1_cam, id1_rvec_cam = estimate_square_pose_from_marker(
+                corner,
+                marker_id,
+                MARKER_SIZE,
+                camera_matrix,
+                distortion_coeff,
+            )
+
+    if len(obj_points) > 0:
+        obj_points = np.vstack(obj_points)
+        img_points = np.vstack(img_points)
+        # 全検出マーカーの頂点から荷物中心位置・姿勢をPnP推定
+        success, rvec_sol, tvec_sol = cv2.solvePnP(
+            obj_points,
+            img_points,
+            camera_matrix,
+            distortion_coeff,
+            flags=cv2.SOLVEPNP_ITERATIVE
+        )
+        if success:
+            cargo_pose = (tvec_sol.reshape(3), rvec_sol.reshape(3))
+    return id1_cam, id1_rvec_cam, cargo_pose, bool(len(obj_points))
+
+
 def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
     global running, target, gps_now, current_yaw_deg, initial_target_set, guided_mode_active
     global last_center_cam, last_rvec_cargo
@@ -2585,78 +2533,17 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
         )
         return
 
-    print(f"カメラ初期化中（解像度: {CAMERA_WIDTH}x{CAMERA_HEIGHT}）...")
-    picam2 = None
-    cap = None
+    cameras = open_camera(
+        cv2, Picamera2 if HAS_PICAMERA2 else None,
+        CAMERA_WIDTH, CAMERA_HEIGHT, AR_MEASUREMENT_FPS, AR_FRAME_DURATION_US,
+    )
+    if cameras is None:
+        return
+    picam2, cap = cameras
     video_writer = None
-    if HAS_PICAMERA2:
-        print("Raspberry Pi Camera (Picamera2) を使用します。")
-        try:
-            picam2 = Picamera2()
-            config = picam2.create_preview_configuration(main={"format": 'BGR888', "size": (CAMERA_WIDTH, CAMERA_HEIGHT)})
-            picam2.configure(config)
-            picam2.start()
-            try:
-                picam2.set_controls({
-                    "FrameDurationLimits": (
-                        AR_FRAME_DURATION_US,
-                        AR_FRAME_DURATION_US,
-                    )
-                })
-                print(
-                    f"✓ AR計測レート上限を{AR_MEASUREMENT_FPS}Hz"
-                    f"（{AR_FRAME_DURATION_US}μs/frame）に設定しました。"
-                )
-            except Exception as e:
-                print(
-                    f"⚠ Picamera2で{AR_MEASUREMENT_FPS}Hzを設定できません"
-                    f" ({e})。カメラ既定レートで続行します。"
-                )
-            print(f"✓ Picamera2 起動完了 ({CAMERA_WIDTH}x{CAMERA_HEIGHT})")
-        except Exception as e:
-            print(f"⚠ Picamera2 の起動に失敗しました: {e}。USBカメラへの切り替えを試みます。")
-            picam2 = None
-    if picam2 is None:
-        print("USBカメラ (VideoCapture) を起動します。")
-        cap = cv2.VideoCapture(0)
-        if not cap.isOpened():
-            print("❌ エラー: カメラを開けませんでした。追跡スレッドを停止します。")
-            return
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-        if not cap.set(cv2.CAP_PROP_FPS, AR_MEASUREMENT_FPS):
-            print(
-                f"⚠ USBカメラが{AR_MEASUREMENT_FPS}Hz設定を受け付けませんでした。"
-            )
-        if not cap.set(cv2.CAP_PROP_BUFFERSIZE, 1):
-            print("⚠ USBカメラのフレームバッファサイズを1にできませんでした。")
-        actual_camera_fps = cap.get(cv2.CAP_PROP_FPS)
-        if actual_camera_fps > 0:
-            print(f"USBカメラ申告FPS: {actual_camera_fps:.1f}")
-        print(f"✓ USBカメラ 起動完了 ({CAMERA_WIDTH}x{CAMERA_HEIGHT})")
-    # カメラキャリブレーションパラメータの読み込み
-    params_file = Path(__file__).resolve().parent / "camera_params.npz"
-    # デフォルト値（640x360用）を新解像度に合わせてスケール調整
-    camera_matrix = np.array([
-        [786.38858756 * (CAMERA_WIDTH / 640.0),   0.,                                     351.02240753 * (CAMERA_WIDTH / 640.0)],
-        [0.,                                    788.85699087 * (CAMERA_HEIGHT / 360.0),  260.48178893 * (CAMERA_HEIGHT / 360.0)],
-        [0.,                                    0.,                                     1.]
-    ])
-    distortion_coeff = np.array([-0.03169828, -0.16365523, 0.0051104, -0.00278013, 0.50978427])
-    if params_file.exists():
-        try:
-            with np.load(params_file) as data:
-                camera_matrix = data["mtx"]
-                distortion_coeff = data["dist"]
-            print(f"✓ カメラ内部パラメータをロードしました: {params_file}")
-            print(
-                "  画像上の光学主点 (cx, cy): "
-                f"({camera_matrix[0, 2]:.2f}, {camera_matrix[1, 2]:.2f}) px"
-            )
-        except Exception as e:
-            print(f"⚠ カメラパラメータのロードに失敗しました ({e})。デフォルト値を使用します。")
-    else:
-        print("⚠ camera_params.npz が見つかりません。デフォルトのキャリブレーション値を使用します。")
+    camera_matrix, distortion_coeff = load_camera_calibration(
+        Path(__file__).resolve().parent / "camera_params.npz", CAMERA_WIDTH, CAMERA_HEIGHT,
+    )
     # ArUcoディテクタの設定
     # ✅ OpenCV 4.6（Debian 12 の python3-opencv）と 4.7+ / 5.x の API 差は
     #    build_aruco_detector() が吸収します（理由は同関数の直前のコメント）。
@@ -2704,37 +2591,9 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
             ar_cargo_ned = None
             ar_target_ned = None
             ar_hand_camera = None
-            # フレーム取得
-            if picam2:
-                request = picam2.capture_request()
-                try:
-                    img = request.make_array("main")
-                    metadata = request.get_metadata()
-                    sensor_timestamp_ns = metadata.get("SensorTimestamp")
-                    if sensor_timestamp_ns is None:
-                        frame_timestamp_s = time.time()
-                        if not warned_missing_sensor_timestamp:
-                            print(
-                                "⚠ Picamera2のSensorTimestampがありません。"
-                                "フレーム取得時刻を代用するため、校正時刻の精度が低下します。"
-                            )
-                            warned_missing_sensor_timestamp = True
-                    else:
-                        frame_timestamp_s = _camera_sensor_timestamp_to_unix(
-                            sensor_timestamp_ns
-                        )
-                    ret = True
-                finally:
-                    request.release()
-            else:
-                ret, img = cap.read()
-                frame_timestamp_s = time.time()
-                if not warned_missing_sensor_timestamp:
-                    print(
-                        "⚠ USBカメラはOpenCVのフレーム取得完了時刻を使用します。"
-                        "撮影時刻との遅延が残るため、精密校正にはPicamera2を使用してください。"
-                    )
-                    warned_missing_sensor_timestamp = True
+            ret, img, frame_timestamp_s, warned_missing_sensor_timestamp = read_camera_frame(
+                picam2, cap, warned_missing_sensor_timestamp,
+            )
             if not ret or img is None:
                 time.sleep(0.01)
                 continue
@@ -2745,81 +2604,9 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
             # ids の形状は OpenCV 4.x の (N,1) と 5.x の (N,) で異なるため、
             # 形状非依存ヘルパに集約する（None / 0 件検出は []）。
             detected_ids = aruco_ids_to_list(ids)
-            needs_world_pose = any(
-                marker_id == ID_CENTER_MARKER
-                or marker_id in SQUARE_MARKER_IDS
-                for marker_id in detected_ids
+            frame_camera_pose, last_camera_pose_match_warning = match_camera_pose(
+                detected_ids, frame_timestamp_s, last_camera_pose_match_warning,
             )
-            frame_camera_pose = None
-            if needs_world_pose:
-                with io_lock:
-                    clock_offset_s = motive_clock_offset_s
-                motive_frame_timestamp_s = (
-                    frame_timestamp_s - clock_offset_s
-                    if math.isfinite(clock_offset_s)
-                    else frame_timestamp_s
-                )
-                if CAMERA_ORIENTATION_SOURCE == "motive":
-                    match_deadline = time.monotonic() + MOTIVE_POSE_MATCH_WAIT_S
-                    while True:
-                        frame_camera_pose = _camera_pose_at_frame_time(
-                            motive_frame_timestamp_s
-                        )
-                        if (
-                            frame_camera_pose is not None
-                            or time.monotonic() >= match_deadline
-                        ):
-                            break
-                        time.sleep(0.002)
-                else:
-                    R_imu_camera_to_ned = _active_camera_to_ned_rotation()
-                    with io_lock:
-                        vehicle_position_ned = np.array(
-                            [gps_now['x'], gps_now['y'], gps_now['z']],
-                            dtype=np.float32,
-                        )
-                    camera_position_ned = (
-                        vehicle_position_ned
-                        + R_imu_camera_to_ned @ _selected_camera_optical_offset()
-                    )
-                    frame_camera_pose = (
-                        R_imu_camera_to_ned,
-                        camera_position_ned,
-                        motive_frame_timestamp_s,
-                    )
-
-                if (
-                    frame_camera_pose is None
-                    and time.monotonic() - last_camera_pose_match_warning >= 5.0
-                ):
-                    with io_lock:
-                        camera_history = list(
-                            motive_rigid_body_pose_history[
-                                CAMERA_RIGID_BODY_ID
-                            ]
-                        )
-                    oldest_camera_timestamp = (
-                        camera_history[0][0]
-                        if camera_history
-                        else float("nan")
-                    )
-                    latest_camera_timestamp = (
-                        camera_history[-1][0]
-                        if camera_history
-                        else float("nan")
-                    )
-                    print(
-                        "⚠ 撮影時刻に対応するMotive RB3姿勢を補間できません。"
-                        f"frame={frame_timestamp_s:.6f}s, "
-                        f"RB3履歴=[{oldest_camera_timestamp:.6f}, "
-                        f"{latest_camera_timestamp:.6f}]s, "
-                        f"待機={MOTIVE_POSE_MATCH_WAIT_S * 1000:.0f}ms, "
-                        f"許容サンプル間隔="
-                        f"{MOTIVE_POSE_INTERPOLATION_MAX_GAP_S:.3f}s。"
-                        "このフレームのAR NED姿勢はCSVに記録されません。"
-                        "時計同期とMotiveカメラ剛体の受信を確認してください。"
-                    )
-                    last_camera_pose_match_warning = time.monotonic()
             has_cargo = False
             has_id1 = False
             used_last_center = False
@@ -2834,66 +2621,32 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
             R_cam_cargo = None
             
             if ids is not None:
-                obj_points = []
-                img_points = []
-                # ids の参照は aruco_ids_to_list() に集約する。
-                # 旧実装は 2 次元前提の添字参照だったため、OpenCV 5.x の
-                # (N,) 形状で IndexError になった（SITL_RESULT.md 10 章 実行 2）。
-                # detected_ids には従来どおり append するため、反復はコピーで行う。
-                for marker_id, corner in zip(list(detected_ids), corners):
-                    detected_ids.append(marker_id)
-                    # ID2-5: 荷物の頂点として中心を推定
-                    if marker_id in MARKER_CENTER_OFFSETS:
-                        O_id = MARKER_CENTER_OFFSETS[marker_id]
-                        # 各マーカーの4頂点の3D座標（荷物座標系）
-                        corners_3d = np.array([
-                            [O_id[0] - MARKER_SIZE / 2, O_id[1] + MARKER_SIZE / 2, 0.0],
-                            [O_id[0] + MARKER_SIZE / 2, O_id[1] + MARKER_SIZE / 2, 0.0],
-                            [O_id[0] + MARKER_SIZE / 2, O_id[1] - MARKER_SIZE / 2, 0.0],
-                            [O_id[0] - MARKER_SIZE / 2, O_id[1] - MARKER_SIZE / 2, 0.0],
-                        ], dtype=np.float32)
-                        obj_points.append(corners_3d)
-                        img_points.append(corner.reshape(4, 2))
-                    # ID1: ドローン側マーカー（補正用）
-                    elif marker_id == ID_CENTER_MARKER:
-                        id1_cam, id1_rvec_cam = estimate_square_pose_from_marker(
-                            corner,
-                            marker_id,
-                            MARKER_SIZE,
-                            camera_matrix,
-                            distortion_coeff,
-                        )
+                id1_cam, id1_rvec_cam, cargo_pose, has_cargo_markers = estimate_detected_marker_poses(
+                    corners, detected_ids, camera_matrix, distortion_coeff,
+                )
 
                 used_last_center = False
                 center_cam = None
                 rvec_cargo = None
                 
-                if len(obj_points) > 0:
-                    obj_points = np.vstack(obj_points)
-                    img_points = np.vstack(img_points)
-                    # 全検出マーカーの頂点から荷物中心位置・姿勢をPnP推定
-                    success, rvec_sol, tvec_sol = cv2.solvePnP(
-                        obj_points,
-                        img_points,
-                        camera_matrix,
-                        distortion_coeff,
-                        flags=cv2.SOLVEPNP_ITERATIVE
-                    )
-                    if success:
-                        center_cam = tvec_sol.reshape(3)
-                        rvec_cargo = rvec_sol.reshape(3)
-                        raw_rvec_cargo = rvec_cargo.copy()
-                        last_center_cam = center_cam
-                        last_rvec_cargo = rvec_cargo
-                        has_cargo = True
-                else:
-                    # 頂点マーカーが見えないがID1のみ見えている場合は最後に記録した中心情報を利用
-                    if id1_cam is not None and last_center_cam is not None and last_rvec_cargo is not None:
-                        center_cam = last_center_cam
-                        rvec_cargo = last_rvec_cargo
-                        raw_rvec_cargo = rvec_cargo.copy()
-                        used_last_center = True
-                        has_cargo = True
+                if cargo_pose is not None:
+                    center_cam, rvec_cargo = cargo_pose
+                    raw_rvec_cargo = rvec_cargo.copy()
+                    last_center_cam = center_cam
+                    last_rvec_cargo = rvec_cargo
+                    has_cargo = True
+                elif (
+                    not has_cargo_markers
+                    and id1_cam is not None
+                    and last_center_cam is not None
+                    and last_rvec_cargo is not None
+                ):
+                    # 頂点マーカーが見えず ID1 だけ見えている場合は直前の荷物姿勢を使う。
+                    center_cam = last_center_cam
+                    rvec_cargo = last_rvec_cargo
+                    raw_rvec_cargo = rvec_cargo.copy()
+                    used_last_center = True
+                    has_cargo = True
 
                 if id1_cam is not None:
                     has_id1 = True
@@ -3399,73 +3152,21 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
 
             # Local window and/or SSH browser stream share the annotated frame.
             if show_window or stream_enabled:
-                display = img.copy()
-                if ids is not None:
-                    display = aruco.drawDetectedMarkers(display, corners, ids)
-                    
-                    # ID1の検出姿勢（オフセット適用前）を軸で表示する。
-                    if has_id1 and raw_id1_cam is not None and id1_rvec_cam is not None:
-                        try:
-                            cv2.drawFrameAxes(
-                                display, camera_matrix, distortion_coeff,
-                                id1_rvec_cam, raw_id1_cam, MARKER_SIZE * 1.5
-                            )
-                        except AttributeError:
-                            try:
-                                cv2.aruco.drawAxis(
-                                    display, camera_matrix, distortion_coeff,
-                                    id1_rvec_cam, raw_id1_cam, MARKER_SIZE * 1.5
-                                )
-                            except AttributeError:
-                                pass
-
-                    if has_cargo and raw_center_cam is not None and raw_rvec_cargo is not None:
-                        # Cargo中心と軸はオフセット適用前のPnP推定値を表示する。
-                        center_pts_3d = np.array([[0.0, 0.0, 0.0]], dtype=np.float32)
-                        center_img_pts, _ = cv2.projectPoints(
-                            center_pts_3d, raw_rvec_cargo, raw_center_cam, camera_matrix, distortion_coeff
-                        )
-                        center_pixel = tuple(center_img_pts[0][0].astype(int))
-                        cv2.circle(display, center_pixel, 8, (0, 255, 0), 2, lineType=cv2.LINE_AA)
-                        cv2.circle(display, center_pixel, 2, (0, 255, 0), -1, lineType=cv2.LINE_AA)
-                        H, W = img.shape[:2]
-                        display_dx = center_pixel[0] - W // 2
-                        display_dy = center_pixel[1] - H // 2
-                        cv2.putText(display, f"Cargo Center PRE-offset (px): ({display_dx}, {display_dy})", 
-                                    (center_pixel[0] + 10, center_pixel[1] - 10),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
-
-                        # 2. 座標系の描画 (X:赤, Y:緑, Z:青)
-                        try:
-                            cv2.drawFrameAxes(display, camera_matrix, distortion_coeff, raw_rvec_cargo, raw_center_cam, SQUARE_SIDE)
-                        except AttributeError:
-                            try:
-                                cv2.aruco.drawAxis(display, camera_matrix, distortion_coeff, raw_rvec_cargo, raw_center_cam, SQUARE_SIDE)
-                            except AttributeError:
-                                pass
-
-                        # 3. ID2-5がすべて検出されている場合、15cm四方の枠を描画
-                        if len([mid for mid in [2, 3, 4, 5] if mid in detected_ids]) == 4:
-                            square_pts_3d = np.array([
-                                [-HALF_SIDE,  HALF_SIDE, 0.0],
-                                [ HALF_SIDE,  HALF_SIDE, 0.0],
-                                [ HALF_SIDE, -HALF_SIDE, 0.0],
-                                [-HALF_SIDE, -HALF_SIDE, 0.0]
-                            ], dtype=np.float32)
-                            square_img_pts, _ = cv2.projectPoints(
-                                square_pts_3d, raw_rvec_cargo, raw_center_cam, camera_matrix, distortion_coeff
-                            )
-                            pts_2d = square_img_pts.reshape(-1, 2).astype(np.int32)
-                            cv2.polylines(display, [pts_2d], isClosed=True, color=(0, 165, 255), thickness=2, lineType=cv2.LINE_AA)
-                            cv2.putText(display, "15cm Cargo Frame", (pts_2d[0][0], pts_2d[0][1] - 10),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1, cv2.LINE_AA)
-
-                        # 4. 画面上にID1の相対位置を表示
-                        if has_id1:
-                            text_str = f"ID1 Rel to Center: X:{dist_x:.3f} Y:{dist_y:.3f} Z:{dist_z:.3f}"
-                            cv2.putText(display, text_str, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
-                        else:
-                            cv2.putText(display, "ID1 Rel to Center: N/A (ID1 invisible)", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, lineType=cv2.LINE_AA)
+                hand_pose = (
+                    (raw_id1_cam, id1_rvec_cam)
+                    if has_id1 and raw_id1_cam is not None and id1_rvec_cam is not None
+                    else None
+                )
+                cargo_pose = (
+                    (raw_center_cam, raw_rvec_cargo)
+                    if has_cargo and raw_center_cam is not None and raw_rvec_cargo is not None
+                    else None
+                )
+                display = draw_marker_poses(
+                    cv2, aruco, img, (corners, ids, detected_ids),
+                    (camera_matrix, distortion_coeff), (MARKER_SIZE, SQUARE_SIDE),
+                    hand_pose, cargo_pose, (dist_x, dist_y, dist_z),
+                )
 
                 if stream_enabled and now - last_stream_frame_time >= 0.1:
                     stream_img = cv2.resize(
@@ -3824,126 +3525,9 @@ def record_data():
         ])
         time.sleep(1 / AR_LOG_HZ)
 def save_csv():
-    if not data_records:
-        print("⚠ 記録なし")
-        return
-    now = datetime.datetime.now(pytz.timezone("Asia/Tokyo")).strftime("%Y%m%d_%H%M%S")
-    path = CSV_DIR / f"{now}_1.csv"
-    with open(path, 'w', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            'Time_s', 
-            'GPS_Drone_X_m', 'GPS_Drone_Y_m', 'GPS_Drone_Z_m', 
-            'Target_Drone_X_m', 'Target_Drone_Y_m', 'Target_Drone_Z_m',
-            'Est_Cargo_X_m', 'Est_Cargo_Y_m', 'Est_Cargo_Z_m', 
-            'Cargo_Detected', 'ID1_Detected',
-            'ID1_to_Cargo_DX_m', 'ID1_to_Cargo_DY_m', 'ID1_to_Cargo_DZ_m',
-            'Cargo_Center_Pixel_Dev_X_px', 'Cargo_Center_Pixel_Dev_Y_px',
-            # ✅ Motive ID1センサ（ドローン真値）
-            'Motive_Drone_X_m', 'Motive_Drone_Y_m', 'Motive_Drone_Z_m',
-            'Motive_Cargo_X_m', 'Motive_Cargo_Y_m', 'Motive_Cargo_Z_m',
-            'Motive_Rel_X_m', 'Motive_Rel_Y_m', 'Motive_Rel_Z_m',
-            'Motive_Roll_rad', 'Motive_Pitch_rad', 'Motive_Yaw_rad',
-            # ✅ カメラ Motive センサ（カメラ rigid body）
-            'Motive_Camera_X_m', 'Motive_Camera_Y_m', 'Motive_Camera_Z_m',
-            'Motive_Camera_Received',
-            'Motive_Camera_QX', 'Motive_Camera_QY',
-            'Motive_Camera_QZ', 'Motive_Camera_QW',
-            'Motive_Camera_Pose_Time_s',
-            'Motive_Camera_R00', 'Motive_Camera_R01', 'Motive_Camera_R02',
-            'Motive_Camera_R10', 'Motive_Camera_R11', 'Motive_Camera_R12',
-            'Motive_Camera_R20', 'Motive_Camera_R21', 'Motive_Camera_R22',
-            'Coord_Source', 'Camera_Orientation_Source',
-            'Pixhawk_Roll_rad', 'Pixhawk_Pitch_rad', 'Pixhawk_Yaw_rad',
-            # ✅ カメラ座標系 生データ
-            'Cargo_Cam_Raw_X_m', 'Cargo_Cam_Raw_Y_m', 'Cargo_Cam_Raw_Z_m',
-            'Hand_Cam_Raw_X_m', 'Hand_Cam_Raw_Y_m', 'Hand_Cam_Raw_Z_m',
-            # ✅ カメラ座標系 Motive真値（逆投影）
-            'Motive_Cargo_Cam_X_m', 'Motive_Cargo_Cam_Y_m', 'Motive_Cargo_Cam_Z_m',
-            'Motive_Hand_Cam_X_m', 'Motive_Hand_Cam_Y_m', 'Motive_Hand_Cam_Z_m',
-            # ✅ AR ID1マーカー姿勢（rvecから算出したRoll/Pitch/Yaw）
-            'AR_Hand_Roll_Cam_rad', 'AR_Hand_Pitch_Cam_rad', 'AR_Hand_Yaw_Cam_rad',
-            'AR_Hand_Roll_W_NED_rad', 'AR_Hand_Pitch_W_NED_rad', 'AR_Hand_Yaw_W_NED_rad',
-            'Motive_Attitude_Received',
-            *[
-                column
-                for rigid_body_id in MOTIVE_RIGID_BODY_IDS
-                for column in (
-                    f'Motive_RB{rigid_body_id}_QX',
-                    f'Motive_RB{rigid_body_id}_QY',
-                    f'Motive_RB{rigid_body_id}_QZ',
-                    f'Motive_RB{rigid_body_id}_QW',
-                    f'Motive_RB{rigid_body_id}_Roll_NED_rad',
-                    f'Motive_RB{rigid_body_id}_Pitch_NED_rad',
-                    f'Motive_RB{rigid_body_id}_Yaw_NED_rad',
-                    f'Motive_RB{rigid_body_id}_Attitude_Received',
-                )
-            ],
-            *[
-                column
-                for rigid_body_id in MOTIVE_RIGID_BODY_IDS
-                for column in (
-                    f'Motive_RB{rigid_body_id}_X_NED_m',
-                    f'Motive_RB{rigid_body_id}_Y_NED_m',
-                    f'Motive_RB{rigid_body_id}_Z_NED_m',
-                    f'Motive_RB{rigid_body_id}_Pose_QX',
-                    f'Motive_RB{rigid_body_id}_Pose_QY',
-                    f'Motive_RB{rigid_body_id}_Pose_QZ',
-                    f'Motive_RB{rigid_body_id}_Pose_QW',
-                    f'Motive_RB{rigid_body_id}_Pose_Time_s',
-                    f'Motive_RB{rigid_body_id}_Pose_Received',
-                )
-            ],
-            *[
-                column
-                for name in ("Hand", "Cargo")
-                for column in (
-                    f'AR_{name}_X_NED_m',
-                    f'AR_{name}_Y_NED_m',
-                    f'AR_{name}_Z_NED_m',
-                    f'AR_{name}_QX_NED',
-                    f'AR_{name}_QY_NED',
-                    f'AR_{name}_QZ_NED',
-                    f'AR_{name}_QW_NED',
-                    f'AR_{name}_Pose_Time_s',
-                    f'AR_{name}_Camera_Pose_Time_s',
-                    f'AR_{name}_Pose_Received',
-                )
-            ],
-            *[
-                column
-                for name in ("Hand", "Cargo")
-                for column in (
-                    f'AR_{name}_PreOffset_X_NED_m',
-                    f'AR_{name}_PreOffset_Y_NED_m',
-                    f'AR_{name}_PreOffset_Z_NED_m',
-                    f'AR_{name}_PreOffset_QX_NED',
-                    f'AR_{name}_PreOffset_QY_NED',
-                    f'AR_{name}_PreOffset_QZ_NED',
-                    f'AR_{name}_PreOffset_QW_NED',
-                )
-            ],
-            # ✅ 新規追加：MAVLink ATTITUDE の鮮度（既存列は変更しない）
-            # Attitude_Age_ms は未受信時 nan、Attitude_Stale は古い/未受信なら 1。
-            # motive モードで Motive 姿勢を受信できている場合は参考情報。
-            'Attitude_Age_ms',
-            'Attitude_Stale',
-            # ✅ 新規追加：目標のクランプ・レート制限の作動状況（末尾に追加）
-            'Target_Desired_X_m', 'Target_Desired_Y_m', 'Target_Desired_Z_m',
-            'Target_Limit_Rate_Active',
-            'Target_Limit_XY_Clamp_Active',
-            'Target_Limit_Z_Clamp_Up', 'Target_Limit_Z_Clamp_Down',
-            'Target_Limit_Invalid',
-            'Target_Hold_Active', 'Target_Hold_Elapsed_s',
-            'Target_Lost_Decay_Active',
-            'Target_Update_Source',
-            # ✅ 新規追加：離陸後の自動移動（末尾に追加。既存列は変更しない）
-            'Auto_Start_Phase',
-            'Auto_Start_Elapsed_s',
-            'Auto_Start_Dist_m',
-        ])
-        writer.writerows(data_records)
-    print(f"\n✓ CSV保存完了: {path} ({len(data_records)} 行)")
+    write_recording(CSV_DIR, data_records, MOTIVE_RIGID_BODY_IDS)
+
+
 # ───── 終了処理 ─────
 # 終了処理でキーボード制御スレッドを待つ上限 [s]。
 # macOS の疑似 TTY では disarm 後に control_thread.join() が戻らず、
