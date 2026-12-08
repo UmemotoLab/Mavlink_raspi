@@ -155,6 +155,8 @@ def test_arhook_diffs_constant(mod, params):
         "GUID_TIMEOUT": (30.0, "AP_Float"),
         "GUID_OPTIONS": (64, "AP_Int32"),
         **{name: row[:2] for name, row in indoor.items()},
+        # AR-hook の水平保持試験では屋内プロファイルの 5.0 を 4.0 に上書きする。
+        "PSC_NE_VEL_P": (4.0, "AP_Float"),
     }
     assert mod.ARHOOK_DIFFS == expected
     assert {name: params[name][:2] for name in expected} == expected
