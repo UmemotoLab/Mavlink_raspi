@@ -122,6 +122,11 @@ TAKEOFF_ALT = 1.50
 TAKEOFF_ALT_ENV_VAR = "AR_HOOK_TAKEOFF_ALT_M"
 TAKEOFF_ALT_MIN_M = 0.30
 TAKEOFF_ALT_MAX_M = 5.00
+TAKEOFF_STABLE_DURATION_S = 2.0
+TAKEOFF_STABLE_MAX_TILT_RAD = math.radians(5.0)
+TAKEOFF_STABLE_MAX_SPEED_MPS = 0.10
+TAKEOFF_STABLE_ALT_ERROR_M = 0.10
+TAKEOFF_POSITION_MAX_AGE_S = 0.5
 # GUIDED+armed を検出して 3 秒後に自動で NAV_TAKEOFF を送る従来動作。
 # スペースキー離陸を既定の運用にするため、既定は無効（0）。AR_HOOK_AUTO_TAKEOFF=1 で復活。
 AUTO_TAKEOFF_ENV_VAR = "AR_HOOK_AUTO_TAKEOFF"
@@ -455,7 +460,7 @@ EXPERIMENT_START_X_M, EXPERIMENT_START_Y_M, _ = gps_to_local_xyz(
     EXPERIMENT_START_LAT, EXPERIMENT_START_LON, REF_ALT
 )
 # ───── 離陸後の自動移動（開始位置へ整列） ─────
-# 既定は無効（従来どおり離陸後すぐカメラ追従）。AR_HOOK_AUTO_START=1 で有効化します。
+# 既定は無効。AR_HOOK_AUTO_START=1 で水平保持が安定してから自動移動します。
 # 有効時は IDLE → TAKEOFF_WAIT → AUTO_TO_START → ARRIVED → TRACK の順に遷移し、
 # TRACK に入るまでカメラ追従による target の書き換えを抑止します。
 AUTO_START_ENV_VAR = "AR_HOOK_AUTO_START"
@@ -539,6 +544,9 @@ io_lock = threading.Lock()
 # ・io_lock を保持したまま送信ラッパーを呼ばないこと（保持区間で送信しない）。
 # ・送信は必ず「MAVLink 送受信ラッパー」セクションの関数経由で行います。
 initial_target_set = False
+takeoff_hold_active = False
+takeoff_hold_xy = None
+last_gps_position_s = None
 guided_mode_active = False  # Guidedモード判定用
 # GUIDED setpoint を最後に送った時刻（time.monotonic）。カメラスレッドと
 # キーボードスレッドが共有し、定期再送の重複送信を避けるために io_lock 配下で
@@ -1299,6 +1307,27 @@ def send_takeoff_command(comm, alt):
     comm.takeoff(alt)
 
 
+def start_takeoff_hold(comm):
+    """離陸位置を固定して離陸を要求する。"""
+    global takeoff_hold_active, takeoff_hold_xy
+    with io_lock:
+        if takeoff_hold_active:
+            return False
+        takeoff_hold_active = True
+        if (last_gps_position_s is not None
+                and time.monotonic() - last_gps_position_s <= TAKEOFF_POSITION_MAX_AGE_S
+                and all(math.isfinite(gps_now[axis]) for axis in ('x', 'y'))):
+            takeoff_hold_xy = gps_now['x'], gps_now['y']
+    try:
+        send_takeoff_command(comm, TAKEOFF_ALT)
+    except MavlinkSendError:
+        with io_lock:
+            takeoff_hold_active = False
+            takeoff_hold_xy = None
+        raise
+    return True
+
+
 def request_space_takeoff(comm):
     """スペースキーによる離陸指令（TAKEOFF_ALT、既定 1.50 m）を 1 回だけ送る。
 
@@ -1333,7 +1362,8 @@ def request_space_takeoff(comm):
     if not vehicle_armed_confirmed:
         print("⚠ スペース離陸: 未 armed のため送信しません（先に arm してください）")
         return False
-    send_takeoff_command(comm, TAKEOFF_ALT)
+    if not start_takeoff_hold(comm):
+        return False
     space_takeoff_sent = True
     space_takeoff_alt = float(TAKEOFF_ALT)
     print(
@@ -1426,6 +1456,10 @@ def send_local_target(comm, x, y, z, home_down_m):
     with io_lock:
         if landing_requested_at_s is not None or landing_confirmed:
             return None
+        if takeoff_hold_active:
+            if not initial_target_set:
+                return None
+            x, y, z = target['x'], target['y'], target['z']
     lat, lon, _alt_ref = local_xyz_to_gps(x, y, z)
     alt_above_home = local_down_to_home_relative_alt(z, home_down_m)
     # ヨーは固定ヨー設定（TARGET_YAW_DEG / AR_HOOK_TARGET_YAW_DEG、既定 0.0=北向き）
@@ -1505,8 +1539,7 @@ def resend_target_if_due(comm, now_s=None):
         SETPOINT_RESEND_INTERVAL_S - SETPOINT_RESEND_TOLERANCE_S
     ):
         return False
-    send_local_target(comm, send_x, send_y, send_z, home_down_m)
-    return True
+    return send_local_target(comm, send_x, send_y, send_z, home_down_m) is not None
 
 
 def rotation_matrix_to_euler_rpy(rotation):
@@ -1798,6 +1831,19 @@ MAVLINK_POLL_INTERVAL_S = 0.005
 # ※ m の受信（recv_msg / wait_heartbeat）は通信部の受信スレッド 1 本だけが行います。
 #    送信は通信部の _send_lock のみを取得し、受信側は _send_lock を取得しないため、
 #    送信ロック内で受信待ちに入ることはありません。
+def takeoff_is_stable(state, alt_rel):
+    """新しい位置・姿勢で、水平保持中の静止条件を判定する。"""
+    att, pos = state.attitude, state.position
+    return (
+        att is not None
+        and 0 <= state.attitude_age_s <= ATTITUDE_STALE_TIMEOUT_S
+        and 0 <= state.position_age_s <= TAKEOFF_POSITION_MAX_AGE_S
+        and math.hypot(att.roll, att.pitch) <= TAKEOFF_STABLE_MAX_TILT_RAD
+        and math.hypot(pos.vx, pos.vy, pos.vz) / 100 <= TAKEOFF_STABLE_MAX_SPEED_MPS
+        and abs(alt_rel - TAKEOFF_ALT) <= TAKEOFF_STABLE_ALT_ERROR_M
+    )
+
+
 def monitor_vehicle(comm):
     """Pixhawk の状態監視（200Hz ポーリング）。受信そのものは MAVLink 通信部の 1 スレッドが行い、
     ここでは最新値キャッシュ（comm.snapshot()）を読むだけです。
@@ -1807,13 +1853,14 @@ def monitor_vehicle(comm):
     """
     global running, gps_now, gps_origin, origin, initial_target_set, guided_mode_active, current_yaw_deg
     global current_roll_rad, current_pitch_rad, current_yaw_rad
-    global vehicle_armed_confirmed
+    global vehicle_armed_confirmed, takeoff_hold_active, takeoff_hold_xy, last_gps_position_s
     guided, armed, takeoff_sent, takeoff_reached = False, False, False, False
     start_time = 0
     gps_origin_set = False
     last_heartbeat_seq = -1
     last_attitude_seq = -1
     last_position_seq = -1
+    stable_since_s = None
     while running:
         state = comm.snapshot()
         if state.link_lost:
@@ -1855,15 +1902,20 @@ def monitor_vehicle(comm):
                 # 従来動作（GUIDED+armed の 3 秒後に自動離陸）。
                 # 既定は無効で、AR_HOOK_AUTO_TAKEOFF=1 を指定したときだけ送ります。
                 if (AUTO_TAKEOFF_ENABLED and guided and not takeoff_sent
+                        and not space_takeoff_sent
                         and landing_requested_at_s is None and not landing_confirmed
-                        and time.time() - start_time > 3):
-                    send_takeoff_command(comm, TAKEOFF_ALT)
+                        and time.time() - start_time > 3
+                        and start_takeoff_hold(comm)):
                     print(f"✓ 離陸指令（{TAKEOFF_ALT:.1f}m）")
                     takeoff_sent = True
                 if not is_guided:
                     # 移動中なら即中断（現在の目標を保持）。安全動作を優先する。
                     auto_start_on_guided_lost()
-                    guided, takeoff_sent, takeoff_reached, initial_target_set = False, False, False, False
+                    guided, takeoff_sent, takeoff_reached = False, False, False
+                    with io_lock:
+                        initial_target_set = takeoff_hold_active = False
+                        takeoff_hold_xy = None
+                    stable_since_s = None
                 if armed and not new_armed:  # アームされていた状態からディスアームされた場合のみ終了
                     print("\n✓ ディスアーム検出")
                     auto_start_abort("disarm")
@@ -1904,6 +1956,7 @@ def monitor_vehicle(comm):
                 north, east, down = gps_to_local_xyz(lat, lon, alt_amsl)
                 origin_log = None
                 takeoff_log = None
+                now_s = time.monotonic()
                 with io_lock:
                     # ✅ 原点関連（gps_origin / gps_now / target）の読み書きは必ずこのロック内
                     if not gps_origin_set:
@@ -1914,32 +1967,62 @@ def monitor_vehicle(comm):
                         gps_origin_set = True
                         origin_log = (north, east, gps_origin['z'])
                     gps_now.update({'x': north, 'y': east, 'z': down})
+                    if (last_gps_position_s is None
+                            or now_s - last_gps_position_s > TAKEOFF_POSITION_MAX_AGE_S):
+                        stable_since_s = None
+                    last_gps_position_s = now_s
+                    if takeoff_hold_active and takeoff_hold_xy is None:
+                        takeoff_hold_xy = north, east
                     # ✅ 離陸判定は home 相対高度（上正）で行います（高度基準の統一）
                     #    自動離陸（takeoff_sent）とスペースキー離陸（space_takeoff_sent）の
                     #    どちらでも、到達判定のしきい値は TAKEOFF_ALT × 0.9 です。
-                    if (takeoff_sent or space_takeoff_sent) and not takeoff_reached \
+                    if (takeoff_sent or space_takeoff_sent) and guided and armed \
+                            and takeoff_hold_active and not takeoff_reached \
                             and alt_rel >= TAKEOFF_ALT * 0.9:
                         takeoff_reached = True
                         # ✅ TAKEOFF_ALT は「離陸地点からの高さ」なので Down へ変換して設定
                         #    離陸直後の初期高度は追従開始前の基準値なので、
                         #    クランプ・レート制限の対象外（追従は commit_target_command 経由）
+                        target['x'], target['y'] = takeoff_hold_xy
                         target['z'] = alt_above_home_to_local_down(
                             TAKEOFF_ALT, gps_origin['z']
                         )
                         initial_target_set = True
-                        takeoff_log = target['z']
+                        hold_target = (target['x'], target['y'], target['z'])
+                        target_limit_log.update(
+                            desired=hold_target, limited=hold_target,
+                            rate_active=False, xy_clamp_active=False,
+                            z_clamp_up_active=False, z_clamp_down_active=False,
+                            invalid=False, hold_active=False, hold_elapsed_s=0.0,
+                            decay_active=False, source="takeoff_hold",
+                        )
+                        takeoff_log = hold_target, gps_origin['z']
                 if origin_log is not None:
                     print(
                         f"✓ 離陸地点のREF座標: X={origin_log[0]:.3f}, Y={origin_log[1]:.3f}, "
                         f"Down={origin_log[2]:.3f}"
                     )
                 if takeoff_log is not None:
+                    hold_target, home_down_m = takeoff_log
                     print(
                         f"✓ 離陸高度到達: home相対 {TAKEOFF_ALT:.2f}m "
-                        f"(target Down={takeoff_log:.2f}m)"
+                        f"→ 離陸地点を水平保持 (N={hold_target[0]:.2f}, E={hold_target[1]:.2f})"
                     )
-                    # 自動移動が有効なときだけ TAKEOFF_WAIT → AUTO_TO_START。
-                    auto_start_on_takeoff_reached()
+                    send_local_target(comm, *hold_target, home_down_m)
+                if (guided and armed and takeoff_reached and takeoff_hold_active
+                        and landing_requested_at_s is None and not landing_confirmed
+                        and takeoff_is_stable(state, alt_rel)):
+                    if stable_since_s is None:
+                        stable_since_s = now_s
+                    elif now_s - stable_since_s >= TAKEOFF_STABLE_DURATION_S:
+                        auto_start_on_takeoff_reached(now_s)
+                        with io_lock:
+                            takeoff_hold_active = False
+                        print("✓ 水平保持が安定しました。移動できます")
+                else:
+                    stable_since_s = None
+        if running and takeoff_hold_active and takeoff_reached:
+            resend_target_if_due(comm)
         # 従来は 1/SEND_HZ = 100ms 周期だったが、ATTITUDE 40Hz 要求に合わせて
         # 5ms 周期に短縮する。GLOBAL_POSITION_INT は 5Hz のままなので、位置更新の
         # 実効レートは従来と同じ（受信したときだけ更新）である。
@@ -2009,6 +2092,8 @@ def commit_target_command(
     )
 
     with io_lock:
+        if takeoff_hold_active:
+            return target['x'], target['y'], target['z']
         target['x'], target['y'], target['z'] = limited
         target_limit_log.update({
             'desired': (float(desired_x), float(desired_y), float(desired_z)),
@@ -2088,7 +2173,7 @@ def update_target_on_detection_lost(comm):
 
 # ───── 離陸後の自動移動（開始位置へ整列） ─────
 # 状態機械:
-#   IDLE --GUIDED+armed--> TAKEOFF_WAIT --離陸高度到達--> AUTO_TO_START
+#   IDLE --GUIDED+armed--> TAKEOFF_WAIT --離陸後の水平保持が安定--> AUTO_TO_START
 #   AUTO_TO_START --到着条件を N フレーム連続--> ARRIVED --次フレーム--> TRACK
 #   AUTO_TO_START --タイムアウト--> TIMEOUT（現在目標を保持）
 #   TAKEOFF_WAIT / AUTO_TO_START --GUIDED解除・disarm・リンク切断・終了--> ABORTED
@@ -2140,11 +2225,11 @@ def auto_start_on_guided_armed(now_s=None):
         auto_start_arrived_logged = False
         auto_start_timeout_warned = False
         auto_start_abort_logged = False
-    print("ℹ 自動移動フェーズ: TAKEOFF_WAIT（離陸高度到達を待ちます）")
+    print("ℹ 自動移動フェーズ: TAKEOFF_WAIT（離陸後の水平保持が安定するまで待ちます）")
 
 
 def auto_start_on_takeoff_reached(now_s=None):
-    """離陸高度到達（initial_target_set=True にした直後）に呼ぶ。"""
+    """離陸後の水平保持が安定した時点から開始位置への移動を始める。"""
     global auto_start_phase, auto_start_started_s, auto_start_elapsed_s
     global auto_start_dist_m, auto_start_arrival_count
     if not AUTO_START_ENABLED:
@@ -2162,19 +2247,6 @@ def auto_start_on_takeoff_reached(now_s=None):
         )
         auto_start_arrival_count = 0
         current_dist = auto_start_dist_m
-        current_x, current_y = gps_now['x'], gps_now['y']
-        base_z = target['z']
-    # ✅ 移動の基準を「離陸高度到達時点の現在位置」へ置き直す。
-    #    離陸直後の target の水平成分は初期値 (0, 0) のままなので、そのまま
-    #    開始位置を指令すると、クランプ前の古い target との差で機体が想定より
-    #    速く飛ぶ可能性があります。ここでは移動ではなく基準の初期化として、
-    #    commit_target_command() に現在位置を渡す（偏差 0・レート制限なし）ことで
-    #    target の書き換え入口を 1 箇所に保ちます。次のフレームから 0.5 m/s で接近。
-    commit_target_command(
-        current_x, current_y, base_z,
-        source="auto_start",
-        apply_rate_limit=False,
-    )
     print(
         "✓ 自動移動を開始します: "
         f"開始位置 N={EXPERIMENT_START_X_M:.2f} E={EXPERIMENT_START_Y_M:.2f} "
@@ -2199,6 +2271,8 @@ def auto_start_update(comm, now_s=None):
     global auto_start_phase, auto_start_elapsed_s, auto_start_dist_m
     global auto_start_arrival_count, auto_start_arrived_logged
     global auto_start_timeout_warned
+    if takeoff_hold_active or landing_requested_at_s is not None or landing_confirmed:
+        return True
     if not AUTO_START_ENABLED:
         return False
     now = time.monotonic() if now_s is None else float(now_s)
@@ -2339,14 +2413,18 @@ def auto_start_update(comm, now_s=None):
     return True
 
 
-def _run_no_camera_wait_loop():
+def _run_no_camera_wait_loop(comm=None):
     """カメラ無し検証モード（--no-camera / AR_HOOK_NO_CAMERA=1）の待機ループ。
 
     camera_tracker_loop の代わりにメインスレッドで running=False を待ち、
     monitor_vehicle / control_loop / GPS_INPUT / record_data を継続させる。
     """
     while running:
-        time.sleep(0.1)
+        if comm is not None and AUTO_START_ENABLED:
+            auto_start_update(comm)
+            time.sleep(1.0 / AR_MEASUREMENT_FPS)
+        else:
+            time.sleep(0.1)
 
 
 def match_camera_pose(detected_ids, frame_timestamp_s, last_camera_pose_match_warning):
@@ -3211,7 +3289,8 @@ def control_loop(comm):
         print("          離陸高度到達後は、スペースを離して押し直すと着陸（LAND）")
         print("  u=南(-N) m=北(+N) h=東(+E) l=西(-W)  … 1 回 {:.2f}m（NED ローカル）".format(
             STEP))
-        print("  w=上 z=下（離陸到達後のみ）  t=基準点復帰  q=終了")
+        print("  w=上 z=下  t=基準点復帰  q=終了")
+        print("  移動キーは「水平保持が安定しました」の表示後に使用できます")
         print("  ※ 機首は目標 yaw で固定（既定 {:.1f}° = 北）。".format(
             TARGET_YAW_SEND_DEG))
         print("    機首を 180°（南）に固定している場合、m=北 は「後退」になります。")
@@ -3238,6 +3317,7 @@ def control_loop(comm):
                 elif landing_requested_at_s is None and not landing_confirmed:
                     request_space_takeoff(comm)
             elif (key in 'umhlwzt'
+                  and not takeoff_hold_active
                   and landing_requested_at_s is None and not landing_confirmed):
                 # キーボード操作も commit_target_command() を通して偏差クランプを適用する。
                 # ただしレートリミッタは掛けない（apply_rate_limit=False）。
@@ -3307,7 +3387,8 @@ def control_loop(comm):
             #    確定済み target を AR_HOOK_SETPOINT_RESEND_HZ（既定 5Hz）で再送する。
             #    直近にカメラ／キーボード経路が送っていればスキップする
             #    （＝同じ目標の二重送信をしない）。target は変更しない。
-            resend_target_if_due(comm)
+            if not takeoff_hold_active:
+                resend_target_if_due(comm)
             # running=False を受けたら最大 50ms でループを抜ける（速やかな終了）。
             # 終了処理は join(timeout=...) で待つ設計だが、ここが長引くと
             # 記録停止と CSV 保存が遅れるため、1 回の待機は 50ms に固定する。
@@ -3538,7 +3619,7 @@ def main(argv=None):
             f" {AUTO_START_ARRIVE_FRAMES} フレーム連続、"
             f"タイムアウト {AUTO_START_TIMEOUT_S:.1f}s）"
             if AUTO_START_ENABLED
-            else f"無効（{AUTO_START_ENV_VAR}=0、既定どおり離陸後すぐカメラ追従）"
+            else f"無効（{AUTO_START_ENV_VAR}=0、水平保持が安定したら手動操作・カメラ追従）"
         )
     )
     # キー入力・カメラ検出が無い間も target を再送する周期（GUID_TIMEOUT 対策）
@@ -3649,7 +3730,7 @@ def main(argv=None):
         control_thread.start()
         
         if no_camera_enabled:
-            _run_no_camera_wait_loop()
+            _run_no_camera_wait_loop(comm)
         else:
             # カメラ追跡ループをメインスレッドで実行 (OpenCV GUI of main thread workaround)
             camera_tracker_loop(comm, show_camera_window, stream_camera)

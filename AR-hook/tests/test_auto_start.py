@@ -185,8 +185,7 @@ def test_disabled_by_default_and_behavior_unchanged():
 
 
 # ───── 2. 有効時の状態遷移と移動 ─────
-def test_takeoff_reached_resets_target_baseline_to_current_position():
-    """離陸時に古い target(0,0) が残っていても、現在位置を基準に置き直す。"""
+def test_auto_start_uses_the_fixed_takeoff_hold_target_as_baseline():
     clock = FakeClock(0.0)
     module = _load_module({"AR_HOOK_AUTO_START": "1"}, clock)
     module.running = True
@@ -194,13 +193,13 @@ def test_takeoff_reached_resets_target_baseline_to_current_position():
     module.initial_target_set = True
     module.gps_origin.update(x=0.0, y=0.0, z=0.0)
     module.gps_now.update(x=5.0, y=5.0, z=-0.5)
-    module.target.update(x=0.0, y=0.0, z=-0.5)
+    module.target.update(x=4.9, y=5.0, z=-0.5)
 
     _call_silently(module.auto_start_on_guided_armed, 0.0)
     _call_silently(module.auto_start_on_takeoff_reached, 1.0)
     assert module.auto_start_phase == "AUTO_TO_START"
-    # 水平目標は現在位置に置き直され、高度目標は従来どおり TAKEOFF_ALT を維持
-    assert module.target["x"] == pytest.approx(5.0)
+    # 機体がずれても離陸地点からの小さな移動指令で始める。
+    assert module.target["x"] == pytest.approx(4.9)
     assert module.target["y"] == pytest.approx(5.0)
     assert module.target["z"] == pytest.approx(-0.5)
 
@@ -496,7 +495,7 @@ def test_invalid_environment_values_exit_at_startup(env):
 class _MonitorComm:
     """GUIDED+armed と高度上昇を仮想時計で与える通信部モック。"""
 
-    def __init__(self, module, clock, stop_at=3.2):
+    def __init__(self, module, clock, stop_at=7.0):
         self.module = module
         self.clock = clock
         self.stop_at = float(stop_at)
@@ -512,22 +511,29 @@ class _MonitorComm:
             self.module.running = False
         heartbeat_seq = int(now / 0.1) + 1
         position_seq = int(now / 0.02) + 1
-        # 離陸到達判定（TAKEOFF_ALT × 0.9）を満たす高さまで上がった状態を模す
-        rel_alt = float(self.module.TAKEOFF_ALT) if now >= 1.0 else 0.0
-        lat, lon, alt = self.module.local_xyz_to_gps(0.0, 0.0, -rel_alt)
+        airborne = bool(self.takeoffs) and now >= 3.30
+        rel_alt = self.module.TAKEOFF_ALT if airborne else 0.0
+        # 離陸前は REF 原点から約 0.87 m 離れ、上昇中にさらに 0.05 m ずれる。
+        north = -0.75 if airborne else -0.80
+        lat, lon, alt = self.module.local_xyz_to_gps(north, 0.34, -rel_alt)
+        # 最初の安定区間の途中で姿勢が途切れ、判定時間がリセットされる。
+        attitude_age_s = 0.2 if 4.35 <= now < 4.65 else 0.0
         return types.SimpleNamespace(
             heartbeat_seq=heartbeat_seq,
-            attitude_seq=0,
+            attitude_seq=position_seq,
+            attitude_age_s=attitude_age_s,
+            position_age_s=0.0,
             position_seq=position_seq,
             heartbeat=object(),
             guided=True,
             armed=True,
-            attitude=None,
+            attitude=types.SimpleNamespace(roll=0.0, pitch=0.0, yaw=0.0),
             position=types.SimpleNamespace(
                 lat=int(round(lat * 1e7)),
                 lon=int(round(lon * 1e7)),
                 alt=int(round(alt * 1000)),
                 relative_alt=int(round(rel_alt * 1000)),
+                vx=0, vy=0, vz=0,
             ),
             link_lost=False,
         )
@@ -535,21 +541,28 @@ class _MonitorComm:
     def takeoff(self, alt_m):
         self.takeoffs.append(float(alt_m))
 
+    def setpoint(self, lat_e7, lon_e7, alt_m, **kwargs):
+        self.commands.append((lat_e7, lon_e7, alt_m))
 
-def test_monitor_vehicle_transitions_to_auto_to_start_when_enabled():
+
+@pytest.mark.parametrize("stop_at, expected_phase", [(6.4, "TAKEOFF_WAIT"), (7.0, "AUTO_TO_START")])
+def test_monitor_waits_for_two_continuous_seconds_of_fresh_telemetry(stop_at, expected_phase):
     clock = FakeClock(0.0)
     module = _load_module({"AR_HOOK_AUTO_START": "1"}, clock)
-    comm = _MonitorComm(module, clock)
+    comm = _MonitorComm(module, clock, stop_at=stop_at)
     module.running = True
     with contextlib.redirect_stdout(io.StringIO()):
         module.monitor_vehicle(comm)
 
-    assert module.auto_start_phase == "AUTO_TO_START"
+    assert module.auto_start_phase == expected_phase
     assert module.initial_target_set is True
     assert len(comm.takeoffs) == 1
     assert comm.takeoffs[0] == pytest.approx(module.TAKEOFF_ALT)
-    assert module.auto_start_started_s is not None
-    # 離陸高度到達時点では target は従来どおり TAKEOFF_ALT（自動移動は次のフレーム）
+    assert module.takeoff_hold_active == (expected_phase == "TAKEOFF_WAIT")
+    assert module.target["x"] == pytest.approx(-0.80, abs=0.015)
+    assert module.target["y"] == pytest.approx(0.34, abs=0.015)
+    assert len(comm.commands) > 1
+    assert all(command == comm.commands[0] for command in comm.commands)
     assert module.target["z"] == pytest.approx(
         -module.TAKEOFF_ALT, abs=1e-9
     )
@@ -566,5 +579,7 @@ def test_monitor_vehicle_stays_disabled_when_auto_start_off():
     assert module.auto_start_phase == "DISABLED"
     assert module.initial_target_set is True
     assert len(comm.takeoffs) == 1
-    # 従来どおり離陸高度だけが設定され、自動移動のログは出ない
+    # 自動移動無効でも水平保持を行い、その後は手動操作を解禁する。
+    assert not module.takeoff_hold_active
+    assert module.target["x"] == pytest.approx(-0.80, abs=0.015)
     assert module.target["z"] == pytest.approx(-module.TAKEOFF_ALT, abs=1e-9)

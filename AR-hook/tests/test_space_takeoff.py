@@ -445,9 +445,9 @@ def test_reach_detection_and_initial_target_follow_takeoff_altitude():
     clock = FakeClock(0.0)
     module = _load_module(clock=clock)
     module.running = True
-    module.space_takeoff_sent = True      # スペースキーで離陸指令済み
-    module.space_takeoff_alt = module.TAKEOFF_ALT
     comm = _AltitudeComm(module, clock, rel_alt=1.40, stop_at=3.0)
+    module.guided_mode_active = module.vehicle_armed_confirmed = True
+    assert module.request_space_takeoff(comm)
     _run_monitor_logged(module, comm)
 
     # 1.5 × 0.9 = 1.35 m に到達しているので初期目標が設定される
@@ -458,8 +458,9 @@ def test_reach_detection_and_initial_target_follow_takeoff_altitude():
     clock2 = FakeClock(0.0)
     module2 = _load_module(clock=clock2)
     module2.running = True
-    module2.space_takeoff_sent = True
     comm2 = _AltitudeComm(module2, clock2, rel_alt=1.30, stop_at=2.0)
+    module2.guided_mode_active = module2.vehicle_armed_confirmed = True
+    assert module2.request_space_takeoff(comm2)
     _run_monitor_logged(module2, comm2)
     assert module2.initial_target_set is False
 
@@ -468,9 +469,10 @@ def test_reach_threshold_scales_with_env_altitude():
     clock = FakeClock(0.0)
     module = _load_module({"AR_HOOK_TAKEOFF_ALT_M": "2.0"}, clock=clock)
     module.running = True
-    module.space_takeoff_sent = True
     # 2.0 × 0.9 = 1.8 m を満たす 1.85 m
     comm = _AltitudeComm(module, clock, rel_alt=1.85, stop_at=3.0)
+    module.guided_mode_active = module.vehicle_armed_confirmed = True
+    assert module.request_space_takeoff(comm)
     _run_monitor_logged(module, comm)
     assert module.initial_target_set is True
     assert module.target["z"] == pytest.approx(-2.0, abs=1e-9)

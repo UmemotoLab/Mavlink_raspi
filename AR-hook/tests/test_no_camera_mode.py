@@ -263,7 +263,7 @@ def _run_main(module, argv=None, camera_choice="2"):
         # 実装ではこのループがメインスレッドを占有するため、記録したら終了させる
         module.running = False
 
-    def wait_loop_recorder():
+    def wait_loop_recorder(comm):
         state.wait_loop_calls.append(True)
         module.running = False
 
