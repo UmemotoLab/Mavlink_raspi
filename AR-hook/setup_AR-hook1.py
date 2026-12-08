@@ -3,11 +3,11 @@
 """AR-hook 運用向け Pixhawk パラメータ投入スクリプト（1 コマンド）.
 
 運用手順は「GUIDED で arm → スペースキーで 1.5 m 離陸 → キーボードで手動移動」。
-本スクリプトはその運用に必要な 157 項目を、EKF/setup_EKF_Observer5.py の
-プロファイル（157 項目）を正としてそのまま取り込み、AR-hook 用の差分 2 項目だけを
-変えて投入する。EKF 側のファイルは変更しない。
+EKF/setup_EKF_Observer5.py の 157 項目を基に、GUIDED 用の 2 項目と
+main の屋内 Observer Direct Phase で調整した PID 7 項目（b2d3a53）を適用する。
+Direct Phase 専用の位相パラメータはファームが異なるため対象外とする。
 
-EKF 側との差分（この 2 項目だけ。値・型・順序は他 155 項目で完全一致）:
+GUIDED 用の設定:
 
   * GUID_TIMEOUT: 3.0 -> 30.0
       手動キー操作はキーを押した瞬間だけ setpoint を送る。押していない 3 秒で
@@ -65,10 +65,17 @@ BRIDGE_SERVICE = "mavlink-bridge"
 MAV_MODE_FLAG_SAFETY_ARMED = 128
 
 # EKF プロファイルからの差分（キー名 -> (値, 型)）。
-# テスト（test_setup_arhook1.py）が「差分がこの 2 項目だけ」であることを検証する。
+# GUIDED 用の設定 2 項目と屋内 PID の調整 7 項目。
 ARHOOK_DIFFS = {
     "GUID_TIMEOUT": (30.0, "AP_Float"),
     "GUID_OPTIONS": (64, "AP_Int32"),
+    "PSC_NE_VEL_P": (5.0, "AP_Float"),
+    "ATC_RAT_RLL_P": (0.07, "AP_Float"),
+    "ATC_RAT_RLL_I": (0.07, "AP_Float"),
+    "ATC_RAT_RLL_D": (0.003, "AP_Float"),
+    "ATC_RAT_PIT_P": (0.07, "AP_Float"),
+    "ATC_RAT_PIT_I": (0.07, "AP_Float"),
+    "ATC_RAT_PIT_D": (0.003, "AP_Float"),
 }
 
 # パラメータ設定（型情報付き）
@@ -175,19 +182,19 @@ params_to_set = {
     'PSC_D_ACC_P': (0.03, 'AP_Float', '垂直加速度制御P（旧PSC_ACCZ_P 0.3から現ファームスケールに変更）'),
     'PSC_D_ACC_I': (0.1, 'AP_Float', '垂直加速度制御I（旧PSC_ACCZ_I 1.0から現ファームスケールに変更）'),
 
-    # === 水平制御PID ===
+    # === 水平制御PID（PSC_NE_VEL_P は main の屋内調整値） ===
     'PSC_NE_POS_P': (5.0, 'AP_Float', '水平位置制御P（旧PSC_POSXY_P）'),
-    'PSC_NE_VEL_P': (6.0, 'AP_Float', '水平速度制御P（旧PSC_VELXY_P）'),
+    'PSC_NE_VEL_P': (5.0, 'AP_Float', '水平速度制御P（旧PSC_VELXY_P）'),
     'PSC_NE_VEL_I': (2.5, 'AP_Float', '水平速度制御I（旧PSC_VELXY_I）'),
     'PSC_NE_VEL_D': (1.0, 'AP_Float', '水平速度制御D（旧PSC_VELXY_D）'),
 
-    # === 姿勢制御PID ===
-    'ATC_RAT_RLL_P': (0.04, 'AP_Float', 'Roll P'),
-    'ATC_RAT_RLL_I': (0.05, 'AP_Float', 'Roll I'),
-    'ATC_RAT_RLL_D': (0.0012, 'AP_Float', 'Roll D'),
-    'ATC_RAT_PIT_P': (0.05, 'AP_Float', 'Pitch P'),
-    'ATC_RAT_PIT_I': (0.05, 'AP_Float', 'Pitch I'),
-    'ATC_RAT_PIT_D': (0.0012, 'AP_Float', 'Pitch D'),
+    # === 姿勢制御PID（ロール・ピッチは main の屋内調整値） ===
+    'ATC_RAT_RLL_P': (0.07, 'AP_Float', 'Roll P'),
+    'ATC_RAT_RLL_I': (0.07, 'AP_Float', 'Roll I'),
+    'ATC_RAT_RLL_D': (0.003, 'AP_Float', 'Roll D'),
+    'ATC_RAT_PIT_P': (0.07, 'AP_Float', 'Pitch P'),
+    'ATC_RAT_PIT_I': (0.07, 'AP_Float', 'Pitch I'),
+    'ATC_RAT_PIT_D': (0.003, 'AP_Float', 'Pitch D'),
     'ATC_RAT_YAW_P': (0.2, 'AP_Float', 'Yaw P'),
     'ATC_RAT_YAW_I': (0.02, 'AP_Float', 'Yaw I'),
 
@@ -1060,7 +1067,7 @@ def run_write(master, verify_params, args):
     else:
         print("\n✅ 全てのパラメータが最終読戻しで一致しました（設定値の送信+読戻し確認）。")
     print("   ※ ArduPilotはPARAM_SET時に自動保存します。電源再投入後の保持は未検証です。")
-    print("   （EKF プロファイル + AR-hook 差分 2 項目: GUID_TIMEOUT / GUID_OPTIONS）")
+    print("   （EKF プロファイル + GUIDED 2 項目 + 屋内 PID 調整 7 項目）")
     print("\n完了")
     return 0
 

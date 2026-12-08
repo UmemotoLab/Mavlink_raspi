@@ -5,7 +5,7 @@
 検証内容:
   * PARAMS 表が 157 項目・重複なし・型/値が整合していること
   * EKF/setup_EKF_Observer5.py の 157 項目と名前・型・値・順序が一致し、
-    差分が GUID_TIMEOUT / GUID_OPTIONS の 2 項目だけであること（重複定義の乖離防止）
+    差分が GUIDED の 2 項目と屋内 PID の調整 7 項目に限られること
   * GUID_TIMEOUT=30.0 / GUID_OPTIONS=64、--no-guid-options で 0 に戻ること
   * --export-param の出力（行数・代表行・順序・既定パス）
   * --check / --only / --skip / --device / --url / --no-stop-bridge の引数解析
@@ -31,7 +31,13 @@ REPO = HERE.parent
 SCRIPT = HERE / "setup_AR-hook1.py"
 EKF_SCRIPT = REPO / "EKF" / "setup_EKF_Observer5.py"
 
-EXPECTED_DIFF = {"GUID_TIMEOUT", "GUID_OPTIONS"}
+INDOOR_SCRIPT = REPO / "observer-direct-phase" / "setup_EKF_Observer5_direct_phase.py"
+INDOOR_PID_KEYS = (
+    "PSC_NE_VEL_P",
+    "ATC_RAT_RLL_P", "ATC_RAT_RLL_I", "ATC_RAT_RLL_D",
+    "ATC_RAT_PIT_P", "ATC_RAT_PIT_I", "ATC_RAT_PIT_D",
+)
+EXPECTED_DIFF = {"GUID_TIMEOUT", "GUID_OPTIONS", *INDOOR_PID_KEYS}
 
 
 def load_module():
@@ -60,12 +66,18 @@ def load_module():
     return module
 
 
-def load_params(path):
+def load_params(path, names=None):
     """params_to_set の dict リテラルを AST から評価する（import 不要）。"""
     tree = ast.parse(Path(path).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "params_to_set":
-            return ast.literal_eval(node.value)
+            if names is None:
+                return ast.literal_eval(node.value)
+            return {
+                key.value: ast.literal_eval(value)
+                for key, value in zip(node.value.keys, node.value.values)
+                if key.value in names
+            }
     raise AssertionError(f"params_to_set not found in {path}")
 
 
@@ -136,21 +148,27 @@ def test_default_values(params):
     assert params["BRD_SER1_RTSCTS"][:2] == (2, "AP_Int8")
 
 
-def test_arhook_diffs_constant(mod):
-    assert mod.ARHOOK_DIFFS == {"GUID_TIMEOUT": (30.0, "AP_Float"),
-                                "GUID_OPTIONS": (64, "AP_Int32")}
+def test_arhook_diffs_constant(mod, params):
+    indoor = load_params(INDOOR_SCRIPT, INDOOR_PID_KEYS)
+    assert set(indoor) == set(INDOOR_PID_KEYS)
+    expected = {
+        "GUID_TIMEOUT": (30.0, "AP_Float"),
+        "GUID_OPTIONS": (64, "AP_Int32"),
+        **{name: row[:2] for name, row in indoor.items()},
+    }
+    assert mod.ARHOOK_DIFFS == expected
+    assert {name: params[name][:2] for name in expected} == expected
 
 
 # ───── EKF との一致 ─────
 
-def test_matches_ekf_except_two(params, ekf_params):
+def test_matches_ekf_except_guided_and_indoor_pid(params, ekf_params):
     assert len(ekf_params) == 157, f"EKF 側が 157 項目ではない: {len(ekf_params)}"
     assert set(params) == set(ekf_params), (
         f"キー集合が違う: only arhook={sorted(set(params) - set(ekf_params))} "
         f"only ekf={sorted(set(ekf_params) - set(params))}")
     diff = [n for n in ekf_params if ekf_params[n][:2] != params[n][:2]]
-    assert set(diff) == EXPECTED_DIFF, f"EKF との差分が 2 項目ではない: {diff}"
-    assert len(diff) == 2, diff
+    assert set(diff) == EXPECTED_DIFF, f"予期しない EKF との差分: {diff}"
 
 
 def test_order_matches_ekf(params, ekf_params):

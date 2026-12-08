@@ -69,7 +69,7 @@
 | レート制限 | `TARGET_MAX_SPEED_MPS = 0.50` m/s（**キー経路は `apply_rate_limit=False`**。§9 D2） | `:114-120`, `:3589-3593` |
 | setpoint 再送 | `AR_HOOK_SETPOINT_RESEND_HZ` 既定 `5.0` Hz（0.2 s ごと、0〜20、0 で無効） | `:252-269`, `:1483-1527`, `:3617-3621` |
 | GPS_INPUT 供給 | `AR_HOOK_GPS_INPUT_ENABLE` 既定 `0`（無効）。`1` で Motive の ID1 を受信してから 15 Hz 送信 | `gps_supplier.py:50`, `AR-hook1.py:270-277` |
-| GUIDED タイムアウト | `GUID_TIMEOUT = 30.0` s / `GUID_OPTIONS = 64`（`setup_AR-hook1.py` の差分 2 項目。**書き込みは今回行わない**） | `setup_AR-hook1.py:70-71`, `:144-148` |
+| GUIDED タイムアウト | `GUID_TIMEOUT = 30.0` s / `GUID_OPTIONS = 64`（`setup_AR-hook1.py` の GUIDED 用設定。**この検証手順では読み取りのみ**） | `setup_AR-hook1.py:70-71`, `:144-148` |
 | 開始位置 | `AR_HOOK_START_LAT` / `AR_HOOK_START_LON` / `AR_HOOK_START_HEIGHT_M`（既定 `36.0757693` / `136.2132945` / 1.50 m） | `:398-432` |
 
 **既定値は変更しません。** `export` するのは `AR_HOOK_GPS_INPUT_ENABLE=1` だけです（B-4 のため）。
