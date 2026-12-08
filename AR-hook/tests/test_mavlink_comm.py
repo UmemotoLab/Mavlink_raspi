@@ -389,7 +389,7 @@ def test_thin_api_builds_expected_mavlink_calls():
 
     comm.set_message_interval(33, 200000)
     comm.takeoff(0.5)
-    comm.command_long(mavutil.mavlink.MAV_CMD_NAV_LAND, param1=9)
+    comm.land()
     comm.setpoint(357578000, 1362132900, 1.1, yaw_rad=0.25, type_mask=0x09F8)
 
     calls = master.mav.calls
@@ -408,7 +408,7 @@ def test_thin_api_builds_expected_mavlink_calls():
 
     land_args = calls[2][1]
     assert land_args[2] == mavutil.mavlink.MAV_CMD_NAV_LAND, land_args
-    assert land_args[4] == 9, land_args
+    assert land_args[4:] == (0,) * 7, land_args
 
     setpoint_args = calls[3][1]
     assert setpoint_args[3] == mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
@@ -599,7 +599,7 @@ def test_arhook1_never_sends_while_io_lock_held():
         tree = ast.parse(f.read())
 
     send_names = {"send_setpoint", "send_takeoff_command", "set_msg_rate"}
-    comm_send_attrs = {"setpoint", "takeoff", "command_long", "set_message_interval"}
+    comm_send_attrs = {"setpoint", "takeoff", "land", "command_long", "set_message_interval"}
 
     def is_send_call(node):
         if not isinstance(node, ast.Call):

@@ -234,6 +234,95 @@ def test_space_key_sends_nav_takeoff_once_and_ignores_key_repeat():
     assert len(comm.setpoints) == 0, "離陸指令以外の setpoint を送っています"
 
 
+class _LandingComm(RecordingComm):
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.lands = []
+        self.state = _snapshot_state(guided=True, armed=True)
+        self.state.guided_raw = True
+        self.state.armed_raw = True
+        self.state.heartbeat_age_s = 0.1
+        self.state.custom_mode_confirmed = 4
+
+    def snapshot(self):
+        return self.state
+
+    def land(self):
+        self.lands.append(self.clock.monotonic())
+
+
+def test_space_requires_a_new_press_after_reaching_takeoff_height():
+    clock = FakeClock()
+    module = _load_module(clock=clock)
+    module.guided_mode_active = module.vehicle_armed_confirmed = True
+    comm = _LandingComm(clock)
+
+    def advance_to_takeoff_height(seconds):
+        clock.advance(seconds)
+        if clock.now >= 0.1:
+            module.initial_target_set = True
+
+    clock.sleep = advance_to_takeoff_height
+    idle_polls = int(module.SPACE_LAND_KEY_GAP_S / 0.05) + 2
+    keys = [" "] * 12 + [None] * idle_polls + [" "] * 5
+    output = _run_control_loop(module, comm, keys)
+
+    assert len(comm.takeoffs) == 1
+    assert len(comm.lands) == 1
+    assert comm.lands[0] >= 12 * 0.05 + module.SPACE_LAND_KEY_GAP_S
+    assert output.count("スペースキーで着陸指令を送信") == 1
+
+
+def test_landing_stops_guided_setpoints_and_keeps_recording():
+    clock = FakeClock()
+    module = _load_module(clock=clock)
+    module.guided_mode_active = module.initial_target_set = True
+    module.gps_origin["z"] = 0.0
+    comm = _LandingComm(clock)
+
+    assert module.request_space_land(comm)
+    assert not module.resend_target_if_due(comm)
+    assert module.send_local_target(comm, 0, 0, -1, 0) is None
+    comm.state.custom_mode_confirmed = module.LAND_CUSTOM_MODE
+    module.update_landing_status(comm.state)
+    assert module.landing_confirmed
+    assert not module.request_space_land(comm)
+    assert not module.resend_target_if_due(comm)
+    assert module.running
+    assert len(comm.lands) == 1
+    assert not comm.setpoints
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("armed", False), ("armed_raw", False), ("guided", False),
+    ("guided_raw", False), ("heartbeat_age_s", 4.0), ("link_lost", True),
+])
+def test_landing_requires_fresh_guided_and_armed_state(field, value):
+    clock = FakeClock()
+    module = _load_module(clock=clock)
+    module.initial_target_set = True
+    comm = _LandingComm(clock)
+    setattr(comm.state, field, value)
+    assert not module.request_space_land(comm)
+    assert not comm.lands
+
+
+def test_unconfirmed_landing_times_out_and_requires_a_retry():
+    clock = FakeClock()
+    module = _load_module(clock=clock)
+    module.initial_target_set = True
+    comm = _LandingComm(clock)
+    assert module.request_space_land(comm)
+
+    clock.advance(module.LAND_CONFIRM_TIMEOUT_S)
+    module.update_landing_status(comm.state)
+    assert module.landing_requested_at_s is None
+    assert not module.landing_confirmed
+    assert len(comm.lands) == 1
+    assert module.request_space_land(comm)
+    assert len(comm.lands) == 2
+
+
 def test_keyboard_thread_survives_idle_polls_then_accepts_space():
     """キー入力なし（get_key() → None）の待機でスレッドが落ちないこと。
 

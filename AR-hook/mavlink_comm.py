@@ -47,6 +47,7 @@ DEFAULT_LINK_TIMEOUT_S = 3.0        # この秒数メッセージが来なけれ
 DEFAULT_TYPE_MASK = 0x09F8          # SET_POSITION_TARGET_GLOBAL_INT の type_mask
 DEFAULT_YAW_RAD = 0.0               # 目標 Yaw（北向き固定）
 GUIDED_CUSTOM_MODE = 4              # ArduCopter の GUIDED モード番号
+LAND_CUSTOM_MODE = 9
 
 # ───── GPS_INPUT（Motive → Pixhawk）─────
 # 既定値は send_GPS3.py の gps_input_send() と同じ値です。
@@ -88,7 +89,7 @@ ENV_HB_CONFIRM_FRAMES = "ARHOOK_HB_CONFIRM_FRAMES"
 MODE_NAMES = {
     0: "STABILIZE", 1: "ACRO", 2: "ALT_HOLD",
     3: "AUTO", 4: "GUIDED", 5: "LOITER",
-    6: "RTL", 7: "CIRCLE", 9: "LAND",
+    6: "RTL", 7: "CIRCLE", LAND_CUSTOM_MODE: "LAND",
     11: "DRIFT", 13: "SPORT", 14: "FLIP",
     15: "AUTOTUNE", 16: "POSHOLD", 17: "BRAKE",
     18: "THROW", 19: "AVOID_ADSB", 20: "GUIDED_NOGPS",
@@ -842,6 +843,10 @@ class MavlinkComm:
     def takeoff(self, alt_m):
         """MAV_CMD_NAV_TAKEOFF を送る（離陸高度は param7）。"""
         self.command_long(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, param7=alt_m)
+
+    def land(self):
+        """MAV_CMD_NAV_LAND を送信し、ArduCopter の LAND モードを要求する。"""
+        self.command_long(mavutil.mavlink.MAV_CMD_NAV_LAND)
 
     def setpoint(self, lat_e7, lon_e7, alt_m, yaw_rad=DEFAULT_YAW_RAD,
                  type_mask=DEFAULT_TYPE_MASK, frame=None):

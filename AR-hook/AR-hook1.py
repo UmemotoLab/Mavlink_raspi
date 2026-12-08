@@ -63,8 +63,11 @@ from attitude_freshness import (
 #    本ファイルは mavutil / recv_match / wait_heartbeat / m.mav.*_send を直接使いません
 #    （19d3881 の通信部移行。pymavlink 依存は通信部モジュール側に閉じ込める）。
 from mavlink_comm import (
+    DEFAULT_LINK_TIMEOUT_S,
+    LAND_CUSTOM_MODE,
     MavlinkComm,
     MavlinkConnectionError,
+    MavlinkSendError,
     MavlinkTimeoutError,
 )
 # ✅ Motive 位置から GPS_INPUT を生成する GPS 供給部（第 3 段階）。
@@ -550,6 +553,12 @@ _last_setpoint_sent_s = None
 #     （通信部の 2 連続フレーム確定値）。スペース離陸の前提条件に使います。
 SPACE_TAKEOFF_KEY = " "
 space_takeoff_sent = False
+# 端末はキーを離したイベントを返さないため、直前のスペース入力からの間隔で判定する。
+SPACE_LAND_KEY_GAP_S = 1.0
+LAND_CONFIRM_TIMEOUT_S = 5.0
+landing_requested_at_s = None
+landing_confirmed = False
+
 space_takeoff_alt = float('nan')
 vehicle_armed_confirmed = False
 # 最後に確定した荷物中心と回転ベクトル（カメラ座標系）を保持
@@ -1311,6 +1320,8 @@ def request_space_takeoff(comm):
         bool: 離陸指令を送ったら True、送らなかったら False。
     """
     global space_takeoff_sent, space_takeoff_alt
+    if landing_requested_at_s is not None or landing_confirmed:
+        return False
     if space_takeoff_sent:
         print(
             f"ℹ スペース離陸: 送信済みです（{space_takeoff_alt:.1f}m、再送しません）"
@@ -1330,6 +1341,51 @@ def request_space_takeoff(comm):
         f" — 床（EKF home）から {TAKEOFF_ALT:.1f}m まで自動上昇します"
     )
     return True
+
+
+def request_space_land(comm):
+    """離陸到達後の明示入力で LAND を要求し、応答待ちの間は GUIDED 送信を止める。"""
+    global landing_requested_at_s
+    with io_lock:
+        if landing_requested_at_s is not None or landing_confirmed or not initial_target_set:
+            return False
+
+    state = comm.snapshot()
+    if (state.link_lost or not state.guided or not state.guided_raw
+            or not state.armed or not state.armed_raw
+            or not 0 <= state.heartbeat_age_s < DEFAULT_LINK_TIMEOUT_S):
+        print("⚠ スペース着陸: GUIDED・armed と通信状態を確認できないため送信しません")
+        return False
+
+    with io_lock:
+        landing_requested_at_s = time.monotonic()
+    try:
+        comm.land()
+    except MavlinkSendError as exc:
+        with io_lock:
+            landing_requested_at_s = None
+        print(f"⚠ スペース着陸: LAND 指令の送信に失敗しました: {exc}")
+        return False
+
+    print("✓ スペースキーで着陸指令を送信（LAND モードの確認待ち）")
+    return True
+
+
+def update_landing_status(state):
+    """確定 HEARTBEAT の LAND 遷移と応答タイムアウトを記録する。"""
+    global landing_requested_at_s, landing_confirmed
+    with io_lock:
+        if landing_requested_at_s is None:
+            return
+        confirmed = state.custom_mode_confirmed == LAND_CUSTOM_MODE
+        if not confirmed and time.monotonic() - landing_requested_at_s < LAND_CONFIRM_TIMEOUT_S:
+            return
+        landing_requested_at_s = None
+        landing_confirmed = confirmed
+    if confirmed:
+        print("✓ LAND モードを確認しました")
+    else:
+        print("⚠ LAND モードを確認できませんでした。GCS でモードを確認してください")
 
 
 def send_setpoint(comm, lat_i, lon_i, alt, yaw_deg=None):
@@ -1364,9 +1420,12 @@ def send_local_target(comm, x, y, z, home_down_m):
         home_down_m: 離陸地点の Down 座標 [m]（gps_origin['z']）
 
     Returns:
-        送信した home 相対高度 [m]。
+        送信した home 相対高度 [m]。着陸要求中または LAND 確認後は None。
     """
     global _last_setpoint_sent_s
+    with io_lock:
+        if landing_requested_at_s is not None or landing_confirmed:
+            return None
     lat, lon, _alt_ref = local_xyz_to_gps(x, y, z)
     alt_above_home = local_down_to_home_relative_alt(z, home_down_m)
     # ヨーは固定ヨー設定（TARGET_YAW_DEG / AR_HOOK_TARGET_YAW_DEG、既定 0.0=北向き）
@@ -1396,7 +1455,7 @@ def can_send_guided_setpoint(guided_active, target_ready, home_down_m):
     カメラ追従・検出ロスト時・キーボード操作の 3 経路すべてがこの関数を使い、
     「GUIDED 以外では送らない」を 1 箇所で保証する。
     """
-    if not guided_active:
+    if not guided_active or landing_requested_at_s is not None or landing_confirmed:
         return False
     if target_ready is not None and not target_ready:
         return False
@@ -1762,6 +1821,7 @@ def monitor_vehicle(comm):
             auto_start_abort("リンク切断")
             running = False
             break
+        update_landing_status(state)
         if state.heartbeat_seq != last_heartbeat_seq:
             last_heartbeat_seq = state.heartbeat_seq
             hb = state.heartbeat
@@ -1795,6 +1855,7 @@ def monitor_vehicle(comm):
                 # 従来動作（GUIDED+armed の 3 秒後に自動離陸）。
                 # 既定は無効で、AR_HOOK_AUTO_TAKEOFF=1 を指定したときだけ送ります。
                 if (AUTO_TAKEOFF_ENABLED and guided and not takeoff_sent
+                        and landing_requested_at_s is None and not landing_confirmed
                         and time.time() - start_time > 3):
                     send_takeoff_command(comm, TAKEOFF_ALT)
                     print(f"✓ 離陸指令（{TAKEOFF_ALT:.1f}m）")
@@ -3147,6 +3208,7 @@ def control_loop(comm):
         print("キーボード制御モード")
         print("  SPACE : 離陸（NAV_TAKEOFF → 床から {:.1f}m まで自動上昇）".format(
             TAKEOFF_ALT))
+        print("          離陸高度到達後は、スペースを離して押し直すと着陸（LAND）")
         print("  u=南(-N) m=北(+N) h=東(+E) l=西(-W)  … 1 回 {:.2f}m（NED ローカル）".format(
             STEP))
         print("  w=上 z=下（離陸到達後のみ）  t=基準点復帰  q=終了")
@@ -3155,6 +3217,7 @@ def control_loop(comm):
         print("    機首を 180°（南）に固定している場合、m=北 は「後退」になります。")
         print("  ※ ArUco追跡動作中は、マーカー検出により目標が自動更新されます")
         print("="*60)
+        last_space_at_s = None
         while running:
             key, moved, echo = get_key(), False, None
             if key == 'q': running = False; break
@@ -3163,10 +3226,19 @@ def control_loop(comm):
                 # TypeError でスレッドが落ちるため、明示的に何もしない。
                 pass
             elif key == SPACE_TAKEOFF_KEY:
-                # スペースキー離陸（1 回だけ）。前提条件は確定 GUIDED かつ確定 armed。
-                # 押し続け・キーリピートでも space_takeoff_sent で再送しません。
-                request_space_takeoff(comm)
-            elif key in 'umhlwzt':
+                now_s = time.monotonic()
+                fresh_press = (
+                    last_space_at_s is None
+                    or now_s - last_space_at_s >= SPACE_LAND_KEY_GAP_S
+                )
+                last_space_at_s = now_s
+                if initial_target_set:
+                    if fresh_press:
+                        request_space_land(comm)
+                elif landing_requested_at_s is None and not landing_confirmed:
+                    request_space_takeoff(comm)
+            elif (key in 'umhlwzt'
+                  and landing_requested_at_s is None and not landing_confirmed):
                 # キーボード操作も commit_target_command() を通して偏差クランプを適用する。
                 # ただしレートリミッタは掛けない（apply_rate_limit=False）。
                 # 1 回の STEP=0.10 m を 1 フレーム分（例: 0.0125 m）に分割すると
