@@ -1,0 +1,37 @@
+[project]
+name = "mavlink-raspi"
+version = "0.1.0"
+description = "ArduPilot MAVLink control and AR-hook precision guidance for Raspberry Pi"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "numpy>=1.26,<3",
+    "pymavlink>=2.4.42",
+    "pyserial>=3.5",
+    "pytz>=2022.7",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+camera = [
+    "opencv-contrib-python>=4.10,<5",
+]
+rtk = [
+    "pyned2lla>=0.1.1",
+    "pynmeagps>=1.1.9",
+    "pyproj>=3.7.0",
+    "pyrtcm>=1.2.1",
+    "pyubx2>=1.4.1",
+]
+analysis = [
+    "matplotlib>=3.8",
+]
+
+[dependency-groups]
+dev = [
+    "matplotlib>=3.8",
+    "pytest>=8",
+    "pytest-mock>=3.14",
+]
+
+[tool.uv]
+package = false
