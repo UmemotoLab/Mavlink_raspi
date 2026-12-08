@@ -2171,42 +2171,53 @@ def scenario_setpoint_resend(module, args):
         )
 
         records["setpoints"].clear()
-        measure_started = time.monotonic()
-        mark("resend_loop_start", f"duration={RESEND_SCENARIO_DURATION_S:.1f}s")
-        while time.monotonic() - measure_started < RESEND_SCENARIO_DURATION_S:
-            module.resend_target_if_due(comm)
-            time.sleep(0.01)
-        mark("resend_loop_end")
+        orig_resend_hz = module.SETPOINT_RESEND_HZ
+        orig_resend_interval = module.SETPOINT_RESEND_INTERVAL_S
+        if module.SETPOINT_RESEND_HZ <= 0:
+            module.SETPOINT_RESEND_HZ = 5.0
+            module.SETPOINT_RESEND_INTERVAL_S = 0.2
+        try:
+            measure_started = time.monotonic()
+            mark("resend_loop_start", f"duration={RESEND_SCENARIO_DURATION_S:.1f}s")
+            while time.monotonic() - measure_started < RESEND_SCENARIO_DURATION_S:
+                module.resend_target_if_due(comm)
+                time.sleep(0.01)
+            mark("resend_loop_end")
 
-        calls = list(records["setpoints"])
-        target_after = (module.target["x"], module.target["y"], module.target["z"])
-        after = comm.snapshot().position
-        if after is not None:
-            north1, east1, down1 = module.gps_to_local_xyz(
-                after.lat / 1e7, after.lon / 1e7, after.alt / 1000.0
+            calls = list(records["setpoints"])
+            target_after = (module.target["x"], module.target["y"], module.target["z"])
+            after = comm.snapshot().position
+            if after is not None:
+                north1, east1, down1 = module.gps_to_local_xyz(
+                    after.lat / 1e7, after.lon / 1e7, after.alt / 1000.0
+                )
+                horizontal_drift = math.hypot(north1 - north, east1 - east)
+                vertical_drift = abs(down1 - target_down)
+            else:
+                horizontal_drift = float("inf")
+                vertical_drift = float("inf")
+
+            # 直近に送った直後の再送はスキップされる（二重送信しない）。
+            count_before_resend = len(records["setpoints"])
+            resend_after_send = module.resend_target_if_due(comm)
+            count_after_resend = len(records["setpoints"])
+            # カメラ相当の 1 回送信 → その直後の再送もスキップされる。
+            module.send_local_target(
+                comm, north, east, target_down, home_down_m
             )
-            horizontal_drift = math.hypot(north1 - north, east1 - east)
-            vertical_drift = abs(down1 - target_down)
-        else:
-            horizontal_drift = float("inf")
-            vertical_drift = float("inf")
-
-        # 直近に送った直後の再送はスキップされる（二重送信しない）。
-        count_before_resend = len(records["setpoints"])
-        resend_after_send = module.resend_target_if_due(comm)
-        count_after_resend = len(records["setpoints"])
-        # カメラ相当の 1 回送信 → その直後の再送もスキップされる。
-        module.send_local_target(
-            comm, north, east, target_down, home_down_m
-        )
-        sent_by_camera = len(records["setpoints"])
-        resend_after_camera = module.resend_target_if_due(comm)
-        count_after_camera = len(records["setpoints"])
-        mark(
-            "duplicate_send_check",
-            f"resend_after_send={resend_after_send} "
-            f"resend_after_camera={resend_after_camera}",
-        )
+            sent_by_camera = len(records["setpoints"])
+            resend_after_camera = module.resend_target_if_due(comm)
+            count_after_camera = len(records["setpoints"])
+            mark(
+                "duplicate_send_check",
+                f"resend_after_send={resend_after_send} "
+                f"resend_after_camera={resend_after_camera}",
+            )
+            resend_hz_used = float(module.SETPOINT_RESEND_HZ)
+            resend_interval_used = float(module.SETPOINT_RESEND_INTERVAL_S)
+        finally:
+            module.SETPOINT_RESEND_HZ = orig_resend_hz
+            module.SETPOINT_RESEND_INTERVAL_S = orig_resend_interval
 
         if len(calls) >= 2:
             rate_hz = (len(calls) - 1) / (calls[-1]["t_s"] - calls[0]["t_s"])
@@ -2266,9 +2277,9 @@ def scenario_setpoint_resend(module, args):
 
         measurements = {
             "duration_s": RESEND_SCENARIO_DURATION_S,
-            "resend_hz_setting": round(float(module.SETPOINT_RESEND_HZ), 3),
+            "resend_hz_setting": round(resend_hz_used, 3),
             "resend_interval_setting_s": round(
-                float(module.SETPOINT_RESEND_INTERVAL_S), 6
+                resend_interval_used, 6
             ),
             "setpoint_messages": len(calls),
             "measured_rate_hz": round(rate_hz, 3),

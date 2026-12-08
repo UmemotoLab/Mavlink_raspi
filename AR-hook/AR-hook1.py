@@ -275,11 +275,11 @@ NO_CAMERA_ENABLED, NO_CAMERA_SOURCE = _env_flag_param(
 # （GUID_TIMEOUT）に掛かる可能性があります。GUIDED かつ離陸到達後
 # （initial_target_set）は、control_loop が「クランプ済みの target」を一定周期で
 # 再送します（target は変更しません）。
-#   AR_HOOK_SETPOINT_RESEND_HZ=5  → 0.2 秒ごとに再送（既定）
-#   AR_HOOK_SETPOINT_RESEND_HZ=0  → 無効（従来どおりキー／カメラ送信のみ）
+#   AR_HOOK_SETPOINT_RESEND_HZ=0  → 無効（既定。GUID_OPTIONS=64 の S-Curve 軌道再初期化による振動を防ぐ）
+#   AR_HOOK_SETPOINT_RESEND_HZ=5  → 0.2 秒ごとに再送（必要な場合のみ明示指定）
 # 範囲 0〜20 の外・数値でない値は起動時にエラー終了します。
 SETPOINT_RESEND_HZ_ENV_VAR = "AR_HOOK_SETPOINT_RESEND_HZ"
-SETPOINT_RESEND_HZ_DEFAULT = 5.0
+SETPOINT_RESEND_HZ_DEFAULT = 0.0
 SETPOINT_RESEND_HZ_MIN = 0.0
 SETPOINT_RESEND_HZ_MAX = 20.0
 SETPOINT_RESEND_HZ, SETPOINT_RESEND_HZ_SOURCE = _env_float_param(
@@ -1541,7 +1541,7 @@ def resend_target_if_due(comm, now_s=None):
     send_local_target() で送るだけにします。
 
     送信条件:
-        * ``AR_HOOK_SETPOINT_RESEND_HZ`` > 0（既定 5Hz。0 で無効）
+        * ``AR_HOOK_SETPOINT_RESEND_HZ`` > 0（既定 0 = 無効）
         * 直近の送信（カメラ／キーボード経路を含む）から 1/Hz 秒以上経過
           → カメラが 40Hz で送っている間やキー入力直後は重複送信しない
         * can_send_guided_setpoint() が真（GUIDED かつ ``initial_target_set``
@@ -3419,7 +3419,7 @@ def control_loop(comm):
                     else:
                         print("⚠ 離陸地点の高度が未確定のため目標を送信しません")
             # ✅ GUIDED かつ離陸到達後は、キー入力もカメラ検出も無い間も
-            #    確定済み target を AR_HOOK_SETPOINT_RESEND_HZ（既定 5Hz）で再送する。
+            #    確定済み target を AR_HOOK_SETPOINT_RESEND_HZ（既定 0 = 無効）で再送する。
             #    直近にカメラ／キーボード経路が送っていればスキップする
             #    （＝同じ目標の二重送信をしない）。target は変更しない。
             if not takeoff_hold_active:
@@ -3665,7 +3665,10 @@ def main(argv=None):
             f"設定ソース: {SETPOINT_RESEND_HZ_SOURCE}"
             f" / 環境変数 {SETPOINT_RESEND_HZ_ENV_VAR}、0 で無効）"
             if SETPOINT_RESEND_HZ > 0
-            else f"無効（{SETPOINT_RESEND_HZ_ENV_VAR}=0）"
+            else (
+                f"無効（{SETPOINT_RESEND_HZ_ENV_VAR}=0、"
+                f"設定ソース: {SETPOINT_RESEND_HZ_SOURCE}）"
+            )
         )
     )
     

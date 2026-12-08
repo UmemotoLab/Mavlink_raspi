@@ -160,30 +160,40 @@ def _setpoint_times(comm):
 
 
 # ───── 1. 既定値と周期計算 ─────
-def test_resend_default_is_5hz():
-    """既定は 5Hz（0.2 秒周期）で、環境変数名も契約として固定する。"""
-    module = _load_module()
+def test_resend_default_is_disabled():
+    """既定は 0Hz（無効）で、環境変数名も契約として固定する。"""
+    clock = FakeClock(0.0)
+    module = _load_module(clock=clock)
     assert module.SETPOINT_RESEND_HZ_ENV_VAR == "AR_HOOK_SETPOINT_RESEND_HZ"
-    assert module.SETPOINT_RESEND_HZ == pytest.approx(5.0)
+    assert module.SETPOINT_RESEND_HZ == 0.0
     assert module.SETPOINT_RESEND_HZ_SOURCE == "デフォルト"
-    assert module.SETPOINT_RESEND_INTERVAL_S == pytest.approx(0.2, abs=1e-12)
+    assert math.isinf(module.SETPOINT_RESEND_INTERVAL_S)
+
+    _prepare_ready_target(module, clock)
+    comm = RecordingComm(clock)
+    for step in range(11):
+        clock.now = step * 0.2
+        assert module.resend_target_if_due(comm) is False
+    assert comm.setpoints == []
 
 
 def test_resend_period_is_much_shorter_than_guid_timeout():
-    """再送周期（0.2 s）が GUID_TIMEOUT（現行 3.0 s）より十分短いこと。
+    """5Hz 指定時の再送周期（0.2 s）が GUID_TIMEOUT（現行 3.0 s）より十分短いこと。
 
     5Hz なら GUID_TIMEOUT の 1/15 で目標が更新されるため、キー入力が無くても
     ArduPilot の GUIDED 目標タイムアウトが成立しません（手順書の計算）。
     """
-    module = _load_module()
+    module = _load_module({"AR_HOOK_SETPOINT_RESEND_HZ": "5"})
+    assert module.SETPOINT_RESEND_HZ == pytest.approx(5.0)
+    assert module.SETPOINT_RESEND_INTERVAL_S == pytest.approx(0.2, abs=1e-12)
     assert module.SETPOINT_RESEND_INTERVAL_S <= GUID_TIMEOUT_CURRENT_S / 5.0
     assert GUID_TIMEOUT_CURRENT_S / module.SETPOINT_RESEND_INTERVAL_S >= 10.0
 
 
 def test_resend_sends_via_control_loop_without_any_key_input():
-    """キー入力が 1 つも無くても 5Hz 相当（0.2 s 周期）で setpoint が出続ける。"""
+    """5Hz 指定時はキー入力が 1 つも無くても 0.2 s 周期で setpoint が出続ける。"""
     clock = FakeClock(0.0)
-    module = _load_module(clock=clock)
+    module = _load_module({"AR_HOOK_SETPOINT_RESEND_HZ": "5"}, clock=clock)
     _prepare_ready_target(module, clock)
     comm = RecordingComm(clock)
 
@@ -198,7 +208,7 @@ def test_resend_function_sends_every_0_2_s_at_5hz():
     control_loop() は 50 ms 周期で呼ぶ想定なので、同じ刻みで評価する。
     """
     clock = FakeClock(0.0)
-    module = _load_module(clock=clock)
+    module = _load_module({"AR_HOOK_SETPOINT_RESEND_HZ": "5"}, clock=clock)
     _prepare_ready_target(module, clock)
     comm = RecordingComm(clock)
 
@@ -220,7 +230,7 @@ def test_resend_function_sends_every_0_2_s_at_5hz():
 def test_resend_does_not_commit_target_command_or_change_target():
     """再送は commit_target_command() を呼ばず、クランプ済み target をそのまま送る。"""
     clock = FakeClock(0.0)
-    module = _load_module(clock=clock)
+    module = _load_module({"AR_HOOK_SETPOINT_RESEND_HZ": "5"}, clock=clock)
     _prepare_ready_target(module, clock, target=(0.80, 0.60, -1.50))
     comm = RecordingComm(clock)
     target_before = dict(module.target)
@@ -248,7 +258,7 @@ def test_resend_does_not_commit_target_command_or_change_target():
 def test_keyboard_press_and_resend_do_not_double_send():
     """キー入力で送った直後は再送しない（同じ目標の二重送信をしない）。"""
     clock = FakeClock(0.0)
-    module = _load_module(clock=clock)
+    module = _load_module({"AR_HOOK_SETPOINT_RESEND_HZ": "5"}, clock=clock)
     _prepare_ready_target(module, clock)
     comm = RecordingComm(clock)
 
@@ -263,7 +273,7 @@ def test_keyboard_press_and_resend_do_not_double_send():
 def test_camera_send_suppresses_resend_until_interval():
     """カメラスレッドが直近に送っていれば、その周期内は再送をスキップする。"""
     clock = FakeClock(10.0)
-    module = _load_module(clock=clock)
+    module = _load_module({"AR_HOOK_SETPOINT_RESEND_HZ": "5"}, clock=clock)
     _prepare_ready_target(module, clock)
     comm = RecordingComm(clock)
 
@@ -295,7 +305,7 @@ def test_camera_send_suppresses_resend_until_interval():
 def test_resend_requires_guided_and_takeoff_reached(guided, target_ready, home_down):
     """GUIDED でない・未離陸・home 未確定では 1 回も送らない。"""
     clock = FakeClock(0.0)
-    module = _load_module(clock=clock)
+    module = _load_module({"AR_HOOK_SETPOINT_RESEND_HZ": "5"}, clock=clock)
     _prepare_ready_target(
         module, clock,
         guided=guided, target_ready=target_ready, home_down=home_down,
@@ -312,7 +322,7 @@ def test_resend_requires_guided_and_takeoff_reached(guided, target_ready, home_d
 def test_resend_uses_can_send_guided_setpoint_gate():
     """再送の可否判定は can_send_guided_setpoint() を経由している（単一の入口）。"""
     clock = FakeClock(0.0)
-    module = _load_module(clock=clock)
+    module = _load_module({"AR_HOOK_SETPOINT_RESEND_HZ": "5"}, clock=clock)
     _prepare_ready_target(module, clock)
     comm = RecordingComm(clock)
 

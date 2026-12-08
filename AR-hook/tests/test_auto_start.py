@@ -561,8 +561,7 @@ def test_monitor_waits_for_two_continuous_seconds_of_fresh_telemetry(stop_at, ex
     assert module.takeoff_hold_active == (expected_phase == "TAKEOFF_WAIT")
     assert module.target["x"] == pytest.approx(-0.80, abs=0.015)
     assert module.target["y"] == pytest.approx(0.34, abs=0.015)
-    assert len(comm.commands) > 1
-    assert all(command == comm.commands[0] for command in comm.commands)
+    assert len(comm.commands) == 1
     assert module.target["z"] == pytest.approx(
         -module.TAKEOFF_ALT, abs=1e-9
     )
