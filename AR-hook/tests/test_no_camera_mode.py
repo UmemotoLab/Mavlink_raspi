@@ -318,14 +318,16 @@ def _run_main(module, argv=None, camera_choice="2"):
     return state
 
 
-# ───── 1. 既定は無効（従来動作が 1 ビットも変わらない）─────
-def test_no_camera_is_disabled_by_default():
+# ───── 1. 既定はカメラ無し（CAMERA_ENABLED_DEFAULT = False）─────
+def test_no_camera_is_enabled_by_default():
     module = _load_module()
+    assert module.CAMERA_ENABLED_DEFAULT is False
     assert module.NO_CAMERA_ENV_VAR == "AR_HOOK_NO_CAMERA"
-    assert module.NO_CAMERA_ENABLED is False
+    assert module.NO_CAMERA_ENABLED is True
     assert module.NO_CAMERA_SOURCE == "デフォルト"
     args = module.build_arg_parser().parse_args([])
     assert args.no_camera is False
+    assert args.camera is False
 
 
 def test_no_camera_flag_default_is_false_and_help_mentions_env():
@@ -360,7 +362,7 @@ def test_env_false_values_keep_camera_enabled(value):
 
 def test_env_empty_value_falls_back_to_default():
     module = _load_module({"AR_HOOK_NO_CAMERA": "  "})
-    assert module.NO_CAMERA_ENABLED is False
+    assert module.NO_CAMERA_ENABLED is True
     assert module.NO_CAMERA_SOURCE == "デフォルト"
 
 
@@ -457,14 +459,36 @@ def test_main_flag_enables_no_camera_even_if_env_is_zero():
     assert state.camera_calls == []
 
 
-# ───── 5. main() 経路（既定＝無効時）は従来動作のまま（回帰）─────
+def test_main_default_skips_camera_prompt_and_uses_wait_loop():
+    """既定（CAMERA_ENABLED_DEFAULT=False）では引数なしでもカメラ無しモードで起動する。"""
+    module = _load_module()
+    state = _run_main(module)
+
+    assert state.camera_prompts == 0
+    assert "ℹ カメラ追従: 無効（AR_HOOK_NO_CAMERA=デフォルト。" in state.output
+    assert state.camera_calls == []
+    assert len(state.wait_loop_calls) == 1
+    assert state.stream_starts == 0
+
+
+def test_main_camera_flag_enables_camera_loop():
+    """--camera 指定時は既定がカメラ無しでもカメラ映像プロンプトと camera_tracker_loop を通る。"""
+    module = _load_module()
+    state = _run_main(module, argv=["--camera"], camera_choice="2")
+
+    assert state.camera_prompts == 1
+    assert len(state.camera_calls) == 1
+    assert state.wait_loop_calls == []
+
+
+# ───── 5. カメラ有効時の回帰テスト（AR_HOOK_NO_CAMERA=0）─────
 @pytest.mark.parametrize(
     "choice, expected_window, expected_stream",
     [("1", True, False), ("2", False, False), ("3", False, True)],
 )
 def test_main_default_keeps_camera_prompt_and_tracker(
         choice, expected_window, expected_stream):
-    module = _load_module()
+    module = _load_module({"AR_HOOK_NO_CAMERA": "0"})
     state = _run_main(module, camera_choice=choice)
 
     # 従来どおり「カメラ映像 1:本体画面 2:なし 3:SSH先のブラウザ」を出す
@@ -576,8 +600,8 @@ def test_no_camera_mode_does_not_touch_cv2_or_aruco():
 
 
 def test_default_mode_still_reaches_the_camera_loop():
-    """対照実験: 既定モードでは camera_tracker_loop（カメラ初期化の入口）を通る。"""
-    module = _load_module()
+    """対照実験: AR_HOOK_NO_CAMERA=0 で camera_tracker_loop（カメラ初期化の入口）を通る。"""
+    module = _load_module({"AR_HOOK_NO_CAMERA": "0"})
     state = _run_main(module, camera_choice="2")
     assert len(state.camera_calls) == 1
     assert state.wait_loop_calls == []

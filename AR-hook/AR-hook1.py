@@ -265,9 +265,14 @@ TAKEOFF_ALT, TAKEOFF_ALT_SOURCE = _env_float_param(
 AUTO_TAKEOFF_ENABLED, AUTO_TAKEOFF_SOURCE = _env_flag_param(
     AUTO_TAKEOFF_ENV_VAR, 0
 )
+# ───── カメラ追従の既定設定（カメラ接続時にここを書き換える）─────
+# カメラを接続して ArUco 追従を使うときは True に変更する
+# （起動時の --camera / --no-camera や環境変数 AR_HOOK_NO_CAMERA でも切替可）。
+CAMERA_ENABLED_DEFAULT = False
 NO_CAMERA_ENV_VAR = "AR_HOOK_NO_CAMERA"
+NO_CAMERA_DEFAULT = 0 if CAMERA_ENABLED_DEFAULT else 1
 NO_CAMERA_ENABLED, NO_CAMERA_SOURCE = _env_flag_param(
-    NO_CAMERA_ENV_VAR, 0
+    NO_CAMERA_ENV_VAR, NO_CAMERA_DEFAULT
 )
 # ───── GUIDED setpoint の定期再送（送信が途切れたときの保険）─────
 # カメラ追従（40Hz）とキー入力（押した瞬間だけ）では、手動キー運用や離陸直後
@@ -299,11 +304,14 @@ SETPOINT_RESEND_TOLERANCE_S = 1e-6
 # ───── GPS_INPUT 供給（Motive → Pixhawk）─────
 # 実機はシリアル 1 本（/dev/ttyAMA0）しか使えないため、send_GPS3.py と同じ
 # ポートを奪い合わないよう、AR-hook 自身が Motive 位置から GPS_INPUT を
-# 15Hz で送れるようにします。既定は無効（従来どおり一切送らない）。
+# 15Hz で送ります。屋内 Motive 運用が前提のため既定は有効（1）。
+# 無効にする場合は GPS_INPUT_DEFAULT = 0 または AR_HOOK_GPS_INPUT_ENABLE=0 を指定。
 #   AR_HOOK_GPS_INPUT_ENABLE=1 → 有効（Motive の ID1 位置を受信してから送信開始）
+#   AR_HOOK_GPS_INPUT_ENABLE=0 → 無効（一切送らない）
 # 注意: 有効時は send_GPS3.py を同時に動かさないでください（二重送信で EKF 混乱）。
+GPS_INPUT_DEFAULT = 1
 GPS_INPUT_ENABLED, GPS_INPUT_SOURCE = _env_flag_param(
-    GPS_INPUT_ENV_VAR, 0
+    GPS_INPUT_ENV_VAR, GPS_INPUT_DEFAULT
 )
 # 供給部の実体（main() で生成・起動。Motive 受信スレッドはこの変数を参照する）
 gps_input_supplier = None
@@ -1195,6 +1203,15 @@ def build_arg_parser():
         help=(
             "カメラを開かずに GUIDED 制御・MAVLink・キーボード操作のみを実行する"
             f"（環境変数 {NO_CAMERA_ENV_VAR}=1 でも有効）"
+        ),
+    )
+    parser.add_argument(
+        "--camera",
+        action="store_true",
+        default=False,
+        help=(
+            "カメラを有効化して ArUco 追従を実行する"
+            f"（環境変数 {NO_CAMERA_ENV_VAR}=0 でも有効）"
         ),
     )
     return parser
@@ -3718,15 +3735,16 @@ def main(argv=None):
                 target=motive_udp_listener, daemon=True
             ).start()
 
-        no_camera_enabled = bool(
-            getattr(args, "no_camera", False) or NO_CAMERA_ENABLED
-        )
+        if getattr(args, "no_camera", False):
+            no_camera_enabled = True
+            no_camera_source = "--no-camera"
+        elif getattr(args, "camera", False):
+            no_camera_enabled = False
+            no_camera_source = "--camera"
+        else:
+            no_camera_enabled = bool(NO_CAMERA_ENABLED)
+            no_camera_source = f"{NO_CAMERA_ENV_VAR}={NO_CAMERA_SOURCE}"
         if no_camera_enabled:
-            no_camera_source = (
-                "--no-camera"
-                if getattr(args, "no_camera", False)
-                else f"{NO_CAMERA_ENV_VAR}={NO_CAMERA_SOURCE}"
-            )
             print(
                 f"ℹ カメラ追従: 無効（{no_camera_source}。"
                 "GUIDED 制御・MAVLink・GPS_INPUT・キーボード操作のみ実行）"

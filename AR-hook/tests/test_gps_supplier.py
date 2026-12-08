@@ -311,11 +311,18 @@ def test_supplier_rejects_invalid_pose_values():
 # ──────────────────────────────────────────────
 #  AR-hook1.py との接続
 # ──────────────────────────────────────────────
-def test_ar_hook_gps_input_is_disabled_by_default():
+def test_ar_hook_gps_input_is_enabled_by_default():
     module = _load_ar_hook()
-    assert module.GPS_INPUT_ENABLED is False
+    assert module.GPS_INPUT_DEFAULT == 1
+    assert module.GPS_INPUT_ENABLED is True
     assert module.GPS_INPUT_SOURCE == "デフォルト"
     assert module.gps_input_supplier is None
+
+
+def test_ar_hook_gps_input_disabled_by_env():
+    module = _load_ar_hook({GPS_INPUT_ENV_VAR: "0"})
+    assert module.GPS_INPUT_ENABLED is False
+    assert GPS_INPUT_ENV_VAR in module.GPS_INPUT_SOURCE
 
 
 def test_ar_hook_gps_input_enabled_by_env():
