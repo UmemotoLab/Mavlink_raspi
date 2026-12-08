@@ -230,6 +230,7 @@ def _run_main(module, argv=None, camera_choice="2"):
         wait_loop_calls=[],
         stream_starts=0,
         set_msg_rate_calls=0,
+        stabilize_on_startup_calls=0,
         save_csv_calls=0,
     )
 
@@ -252,6 +253,11 @@ def _run_main(module, argv=None, camera_choice="2"):
 
     def fake_set_msg_rate(comm):
         state.set_msg_rate_calls += 1
+
+    def fake_stabilize_on_startup(comm):
+        assert comm.started is True, "comm.start() より前に stabilize_on_startup が呼ばれました"
+        state.stabilize_on_startup_calls += 1
+        return True
 
     def fake_thread(target=None, args=(), kwargs=None, daemon=None, name=None):
         thread = _FakeThread(target, args, kwargs, daemon, name)
@@ -281,6 +287,7 @@ def _run_main(module, argv=None, camera_choice="2"):
     replacements = {
         "connect_mavlink": fake_connect,
         "set_msg_rate": fake_set_msg_rate,
+        "stabilize_on_startup": fake_stabilize_on_startup,
         "GpsInputSupplier": fake_gps_factory,
         "input_with_timeout": fake_input,
         # 実スレッドを作らない（record_data の無限ループ等を走らせない）

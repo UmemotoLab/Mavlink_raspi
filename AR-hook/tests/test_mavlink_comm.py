@@ -557,6 +557,41 @@ def test_stop_stops_receive_thread_and_closes():
         raise AssertionError("stop() 後の送信で例外が発生しませんでした")
 
 
+def test_set_copter_mode_sends_do_set_mode():
+    """set_copter_mode() が MAV_CMD_DO_SET_MODE を送信すること。"""
+    master = FakeMaster(heartbeat=make_heartbeat(custom_mode=9, armed=False))
+    comm = build_comm(master)
+    comm.connect()
+    comm.set_copter_mode(mavlink_comm.STABILIZE_CUSTOM_MODE)
+    calls = master.mav.calls_named("command_long_send")
+    assert len(calls) == 1, calls
+    args = calls[0][1]
+    assert args[2] == mavutil.mavlink.MAV_CMD_DO_SET_MODE
+    assert args[4] == mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+    assert args[5] == mavlink_comm.STABILIZE_CUSTOM_MODE
+    comm.stop()
+
+
+def test_disarmed_confirmed_requires_consecutive_heartbeats():
+    """disarmed_confirmed は連続確認フレーム到達後のみ True になり、armed で即 False。"""
+    tracker = mavlink_comm.HeartbeatTracker(confirm_frames=2, system_id=1)
+    assert tracker.disarmed_confirmed is False
+
+    # 1 回目の DISARM HEARTBEAT ではまだ未確定
+    tracker.update(make_heartbeat(custom_mode=9, armed=False), now=1.0)
+    assert tracker.disarmed_confirmed is False
+
+    # 2 回目の DISARM HEARTBEAT で確定
+    tracker.update(make_heartbeat(custom_mode=9, armed=False), now=2.0)
+    assert tracker.disarmed_confirmed is True
+    assert tracker.custom_mode_confirmed == mavlink_comm.LAND_CUSTOM_MODE
+
+    # その後 1 回でも armed が来たら即座に False へ戻る
+    tracker.update(make_heartbeat(custom_mode=9, armed=True), now=3.0)
+    assert tracker.armed_raw is True
+    assert tracker.disarmed_confirmed is False
+
+
 # ──────────────────────────────────────────────
 #  AR-hook1.py が通信部経由であること（静的検査）
 # ──────────────────────────────────────────────
@@ -599,7 +634,10 @@ def test_arhook1_never_sends_while_io_lock_held():
         tree = ast.parse(f.read())
 
     send_names = {"send_setpoint", "send_takeoff_command", "set_msg_rate"}
-    comm_send_attrs = {"setpoint", "takeoff", "land", "command_long", "set_message_interval"}
+    comm_send_attrs = {
+        "setpoint", "takeoff", "land", "set_copter_mode",
+        "command_long", "set_message_interval",
+    }
 
     def is_send_call(node):
         if not isinstance(node, ast.Call):

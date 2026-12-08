@@ -46,6 +46,7 @@ DEFAULT_RECV_POLL_S = 0.02          # 受信ループの待ち時間（50Hz で�
 DEFAULT_LINK_TIMEOUT_S = 3.0        # この秒数メッセージが来なければリンク切断とみなす
 DEFAULT_TYPE_MASK = 0x09F8          # SET_POSITION_TARGET_GLOBAL_INT の type_mask
 DEFAULT_YAW_RAD = 0.0               # 目標 Yaw（北向き固定）
+STABILIZE_CUSTOM_MODE = 0
 GUIDED_CUSTOM_MODE = 4              # ArduCopter の GUIDED モード番号
 LAND_CUSTOM_MODE = 9
 
@@ -87,7 +88,7 @@ ENV_HB_CONFIRM_FRAMES = "ARHOOK_HB_CONFIRM_FRAMES"
 
 # ArduCopter のモード番号 → 名前（EKF/point_to_point_flight.py と同じ表）
 MODE_NAMES = {
-    0: "STABILIZE", 1: "ACRO", 2: "ALT_HOLD",
+    STABILIZE_CUSTOM_MODE: "STABILIZE", 1: "ACRO", 2: "ALT_HOLD",
     3: "AUTO", 4: "GUIDED", 5: "LOITER",
     6: "RTL", 7: "CIRCLE", LAND_CUSTOM_MODE: "LAND",
     11: "DRIFT", 13: "SPORT", 14: "FLIP",
@@ -138,6 +139,7 @@ class MavlinkState:
     mode_name_confirmed: str = "UNKNOWN"
     armed: bool = False                         # 確定 armed（既定 2 連続）
     armed_raw: bool = False                     # 直近の採用フレームの armed
+    disarmed_confirmed: bool = False             # 連続 HEARTBEAT で明示的に確認
     guided: bool = False                        # 確定 guided（custom_mode==4）
     guided_raw: bool = False                    # 直近の採用フレームの guided
     heartbeat_src_system: Optional[int] = None
@@ -317,6 +319,13 @@ class HeartbeatTracker:
     @property
     def armed_raw(self) -> bool:
         return self._armed_raw
+
+    @property
+    def disarmed_confirmed(self) -> bool:
+        return (
+            self._armed_candidate is False
+            and self._armed_candidate_count >= self.confirm_frames
+        )
 
     @property
     def custom_mode_confirmed(self):
@@ -800,6 +809,7 @@ class MavlinkComm:
                 mode_name_confirmed=self._heartbeat_tracker.mode_name_confirmed,
                 armed=self._armed,
                 armed_raw=self._heartbeat_tracker.armed_raw,
+                disarmed_confirmed=self._heartbeat_tracker.disarmed_confirmed,
                 guided=self._heartbeat_tracker.guided,
                 guided_raw=self._heartbeat_tracker.guided_raw,
                 heartbeat_src_system=self._heartbeat_tracker.src_system,
@@ -847,6 +857,14 @@ class MavlinkComm:
     def land(self):
         """MAV_CMD_NAV_LAND を送信し、ArduCopter の LAND モードを要求する。"""
         self.command_long(mavutil.mavlink.MAV_CMD_NAV_LAND)
+
+    def set_copter_mode(self, custom_mode):
+        """ArduCopter のフライトモードを要求する。成立は HEARTBEAT で確認する。"""
+        self.command_long(
+            mavutil.mavlink.MAV_CMD_DO_SET_MODE,
+            param1=mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+            param2=custom_mode,
+        )
 
     def setpoint(self, lat_e7, lon_e7, alt_m, yaw_rad=DEFAULT_YAW_RAD,
                  type_mask=DEFAULT_TYPE_MASK, frame=None):

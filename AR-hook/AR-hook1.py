@@ -65,6 +65,7 @@ from attitude_freshness import (
 from mavlink_comm import (
     DEFAULT_LINK_TIMEOUT_S,
     LAND_CUSTOM_MODE,
+    STABILIZE_CUSTOM_MODE,
     MavlinkComm,
     MavlinkConnectionError,
     MavlinkSendError,
@@ -1287,6 +1288,40 @@ def connect_mavlink(connection=None, args=None):
 #   （GPS_RAW_INT は本スクリプトの位置計測には使用していない）
 ATTITUDE_MSG_INTERVAL_US = 25000
 POSITION_MSG_INTERVAL_US = 200000
+STARTUP_MODE_TIMEOUT_S = 5.0
+
+
+def stabilize_on_startup(comm):
+    """DISARM を確認して起動時に一度だけ STABILIZE を要求する。"""
+    for request_mode in (True, False):
+        deadline = time.monotonic() + STARTUP_MODE_TIMEOUT_S
+        while time.monotonic() < deadline:
+            state = comm.snapshot()
+            if state.link_lost:
+                print("⚠ 起動時の STABILIZE 確認を中止しました（リンク切断）")
+                return False
+            if state.armed_raw or state.armed:
+                print("⚠ armed のため、起動時のモード切り替えを中止しました")
+                return False
+            if (state.disarmed_confirmed
+                    and 0 <= state.heartbeat_age_s < DEFAULT_LINK_TIMEOUT_S):
+                if state.custom_mode == state.custom_mode_confirmed == STABILIZE_CUSTOM_MODE:
+                    print("✓ 起動時の STABILIZE モードを確認しました")
+                    return True
+                if (request_mode and state.custom_mode is not None
+                        and state.custom_mode == state.custom_mode_confirmed):
+                    try:
+                        comm.set_copter_mode(STABILIZE_CUSTOM_MODE)
+                    except MavlinkSendError as exc:
+                        print(f"⚠ 起動時の STABILIZE 指令を送信できませんでした: {exc}")
+                        return False
+                    print("ℹ 起動時の STABILIZE 指令を送信しました（確認待ち）")
+                    break
+            time.sleep(0.05)
+        else:
+            print("⚠ 起動時に STABILIZE を確認できませんでした。送信機でモードを確認してください")
+            return False
+    return False
 
 
 def set_msg_rate(comm):
@@ -3641,6 +3676,7 @@ def main(argv=None):
         comm = connect_mavlink(args=args)
         set_msg_rate(comm)            # 受信頻度の要求（送信ロック内）
         comm.start()                  # 受信スレッドを 1 本だけ開始
+        stabilize_on_startup(comm)
 
         # ───── GPS_INPUT 供給（Motive → Pixhawk）─────
         # 有効時だけ送信スレッドを開始する（既定は無効 = 従来どおり送らない）。
