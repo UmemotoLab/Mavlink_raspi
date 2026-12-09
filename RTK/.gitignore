@@ -1,0 +1,6 @@
+# uv 環境（uv sync で再生成する。リポジトリには含めない）
+.venv/
+
+# Python キャッシュ（追跡解除済み）
+__pycache__/
+*.py[cod]

@@ -350,12 +350,18 @@ def test_csv_header_and_row_lengths_match():
         "Target_Limit_Invalid", "Target_Hold_Active",
         "Target_Hold_Elapsed_s", "Target_Lost_Decay_Active",
         "Target_Update_Source",
-        # 離陸後の自動移動（さらに末尾）
+        # 離陸後の自動移動
         "Auto_Start_Phase", "Auto_Start_Elapsed_s", "Auto_Start_Dist_m",
+        # main 統合（Pixhawk ATTITUDE メタ・NoOffset 位置）
+        "Pixhawk_Attitude_Time_s", "Pixhawk_Attitude_Received",
+        "AR_Hand_NoOffset_X_NED_m", "AR_Hand_NoOffset_Y_NED_m",
+        "AR_Hand_NoOffset_Z_NED_m", "AR_Cargo_NoOffset_X_NED_m",
+        "AR_Cargo_NoOffset_Y_NED_m", "AR_Cargo_NoOffset_Z_NED_m",
     )
     assert header[-len(tail_columns):] == list(tail_columns)
     first = header.index("Attitude_Age_ms")
-    assert row[first:] == [
+    end = header.index("Auto_Start_Dist_m") + 1
+    assert row[first:end] == [
         120, 1,
         1, 2, 3, 1, 0, 1, 0, 1, 0, 1.25, 1, "camera",
         "DISABLED", 0, 1.5,

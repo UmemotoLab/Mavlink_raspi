@@ -9,9 +9,9 @@
     python3 -m pytest -q tests/test_verify_sitl_extra.py
 
 確認内容:
-1. CSV の列数（173）と注目列（Attitude_* / Target_Limit_* / Auto_Start_*）の充足判定
+1. CSV の列数（181）と注目列（Attitude_* / Target_Limit_* / Auto_Start_*）の充足判定
 2. takeoff シナリオ: AR_HOOK_AUTO_TAKEOFF=1 → GUIDED+ARM 検出 → NAV_TAKEOFF(1.5m) → 1.5m 到達
-3. disarm シナリオ: disarm 検出 → 停止 → CSV 保存（列数 173）
+3. disarm シナリオ: disarm 検出 → 停止 → CSV 保存（列数 181）
 4. space_takeoff シナリオ: スペースキーを注入 → NAV_TAKEOFF が 1 回だけ（1.5m）→ 上昇
    （既定では自動離陸が送られないことも同時に確認）
 
@@ -51,9 +51,9 @@ def _write_csv(path, header, rows):
     return path
 
 
-def test_expected_csv_columns_is_173():
-    """save_csv() のヘッダ列数（173）を契約として固定する。"""
-    assert CSV_EXPECTED_COLUMNS == 173
+def test_expected_csv_columns_is_181():
+    """save_csv() のヘッダ列数（181）を契約として固定する。"""
+    assert CSV_EXPECTED_COLUMNS == 181
 
 
 def test_summarize_csv_counts_rows_and_clamp_flags(tmp_path):
@@ -155,7 +155,7 @@ def test_takeoff_scenario_sends_nav_takeoff_and_climbs(tmp_path):
 
 
 def test_disarm_scenario_stops_and_saves_csv(tmp_path):
-    """スタブ相手に disarm 検出 → 停止 → 173 列の CSV 保存を確認。"""
+    """スタブ相手に disarm 検出 → 停止 → 181 列の CSV 保存を確認。"""
     csv_dir = tmp_path / "csv_out"
     csv_dir.mkdir()
     result = _run_verify(

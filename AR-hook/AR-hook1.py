@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import os,sys,select,time,math,threading,termios,tty,datetime,signal,argparse
+import io,os,sys,select,time,math,threading,termios,tty,datetime,signal,argparse
 from pathlib import Path
 from bisect import bisect_right
 from collections import deque
@@ -268,11 +268,22 @@ AUTO_TAKEOFF_ENABLED, AUTO_TAKEOFF_SOURCE = _env_flag_param(
 # ───── カメラ追従の既定設定（カメラ接続時にここを書き換える）─────
 # カメラを接続して ArUco 追従を使うときは True に変更する
 # （起動時の --camera / --no-camera や環境変数 AR_HOOK_NO_CAMERA でも切替可）。
-CAMERA_ENABLED_DEFAULT = False
+CAMERA_ENABLED_DEFAULT = True
 NO_CAMERA_ENV_VAR = "AR_HOOK_NO_CAMERA"
 NO_CAMERA_DEFAULT = 0 if CAMERA_ENABLED_DEFAULT else 1
 NO_CAMERA_ENABLED, NO_CAMERA_SOURCE = _env_flag_param(
     NO_CAMERA_ENV_VAR, NO_CAMERA_DEFAULT
+)
+# ───── ヨー診断表示 ─────
+# True: 1HzのTracker表示に、Pixhawk ATTITUDE yawとMotive各剛体のNEDヨー、
+#       およびその差（一定オフセットか）を [YawDebug] 行で追加表示する。
+DEBUG_YAW = True
+# ───── CSV 記録方式 ─────
+# 既定（0）: 起動から終了まで常時自動記録し、終了時に保存する。
+# 手動（1）: r キーで記録開始・s キーで停止して保存する（AR_HOOK_MANUAL_RECORDING=1）。
+MANUAL_RECORDING_ENV_VAR = "AR_HOOK_MANUAL_RECORDING"
+MANUAL_RECORDING_ENABLED, MANUAL_RECORDING_SOURCE = _env_flag_param(
+    MANUAL_RECORDING_ENV_VAR, 0
 )
 # ───── GUIDED setpoint の定期再送（送信が途切れたときの保険）─────
 # カメラ追従（40Hz）とキー入力（押した瞬間だけ）では、手動キー運用や離陸直後
@@ -304,12 +315,11 @@ SETPOINT_RESEND_TOLERANCE_S = 1e-6
 # ───── GPS_INPUT 供給（Motive → Pixhawk）─────
 # 実機はシリアル 1 本（/dev/ttyAMA0）しか使えないため、send_GPS3.py と同じ
 # ポートを奪い合わないよう、AR-hook 自身が Motive 位置から GPS_INPUT を
-# 15Hz で送ります。屋内 Motive 運用が前提のため既定は有効（1）。
-# 無効にする場合は GPS_INPUT_DEFAULT = 0 または AR_HOOK_GPS_INPUT_ENABLE=0 を指定。
+# 15Hz で送れるようにします。既定は無効（従来どおり一切送らない）。
 #   AR_HOOK_GPS_INPUT_ENABLE=1 → 有効（Motive の ID1 位置を受信してから送信開始）
 #   AR_HOOK_GPS_INPUT_ENABLE=0 → 無効（一切送らない）
 # 注意: 有効時は send_GPS3.py を同時に動かさないでください（二重送信で EKF 混乱）。
-GPS_INPUT_DEFAULT = 1
+GPS_INPUT_DEFAULT = 0
 GPS_INPUT_ENABLED, GPS_INPUT_SOURCE = _env_flag_param(
     GPS_INPUT_ENV_VAR, GPS_INPUT_DEFAULT
 )
@@ -529,7 +539,11 @@ _camera_stream_lock = threading.Lock()
 _camera_stream_jpeg = None
 # ───── 状態変数 ─────
 running = True
-recording = True  # ← 常に記録
+recording = True  # ← 既定は常に記録（AR_HOOK_MANUAL_RECORDING=1 で r/s 手動切替）
+recording_lock = threading.Lock()
+recording_session = None
+pixhawk_attitude_time_s = float('nan')  # ATTITUDEを最後に受信したホスト時刻
+pixhawk_attitude_received = False
 target = {'x':0.0, 'y':0.0, 'z':0.0}
 gps_now = {'x':0.0, 'y':0.0, 'z':0.0}  # ✅ REF原点基準のローカルNED（起動時正規化なし）
 # ✅ gps_origin は「離陸地点（EKF home）を REF フレームで表した参照点」です。
@@ -695,6 +709,7 @@ motive_rigid_body_pose_history = {
 }
 ar_marker_pose_log = {
     name: {
+        "no_offset_position_ned": [float('nan')] * 3,
         "pre_offset_position_ned": [float('nan')] * 3,
         "pre_offset_quaternion_ned": [float('nan')] * 4,
         "position_ned": [float('nan')] * 3,
@@ -781,6 +796,69 @@ def quaternion_to_euler_ned(qx, qy, qz, qw):
     pitch = math.asin(max(-1,min(1, 2*(qw*qy-qz*qx))))
     yaw   = math.atan2(2*(qw*qz+qx*qy), 1-2*(qy**2+qz**2))
     return roll, pitch, yaw
+
+
+def _angle_difference_deg(target_rad, reference_rad):
+    """2つの角度[rad]の差を (-180, 180] 度で返す。"""
+    return math.degrees(math.atan2(
+        math.sin(target_rad - reference_rad),
+        math.cos(target_rad - reference_rad),
+    ))
+
+
+def format_yaw_debug_line(pixhawk_yaw_rad, pixhawk_received, motive_attitudes):
+    """PixhawkヨーとMotive各剛体ヨーの比較文字列を作る（診断専用）。
+
+    Args:
+        pixhawk_yaw_rad: MAVLink ATTITUDE の yaw [rad]。
+        pixhawk_received: ATTITUDE を受信済みなら True。
+        motive_attitudes: {rigid_body_id: (attitude, quaternion, received)}。
+            attitude は (roll, pitch, yaw)[rad]、quaternion は (qx, qy, qz, qw)。
+
+    Returns:
+        1行の文字列。Pixhawk差が一定なら、PixhawkヨーがMotiveヨーと無関係
+        （コンパス由来など）であることを示す。再計算差は変換式の自己診断で、
+        正常時は 0 deg になる。
+    """
+    if pixhawk_received:
+        header = (
+            "[YawDebug] Pixhawk ATTITUDE yaw="
+            f"{math.degrees(pixhawk_yaw_rad):+7.2f}deg "
+            "(MAVLink生値・Motive変換ではない)"
+        )
+    else:
+        header = "[YawDebug] Pixhawk ATTITUDE yaw=N/A (ATTITUDE未受信)"
+
+    parts = []
+    for rigid_body_id, (attitude, quaternion, received) in motive_attitudes.items():
+        if not received:
+            parts.append(f"RB{rigid_body_id}=N/A")
+            continue
+        body_yaw_rad = attitude[2]
+        try:
+            recomputed_yaw_rad = quaternion_to_euler_ned(
+                *_motive_quaternion_to_ned_xyzw(*quaternion)
+            )[2]
+        except ValueError:
+            parts.append(
+                f"RB{rigid_body_id} NEDyaw="
+                f"{math.degrees(body_yaw_rad):+7.2f}deg (再計算不能)"
+            )
+            continue
+        recompute_error_deg = _angle_difference_deg(
+            recomputed_yaw_rad, body_yaw_rad
+        )
+        pixhawk_offset_deg = _angle_difference_deg(
+            pixhawk_yaw_rad, body_yaw_rad
+        )
+        parts.append(
+            f"RB{rigid_body_id} NEDyaw={math.degrees(body_yaw_rad):+7.2f}deg "
+            f"(再計算差={recompute_error_deg:+.1e}deg, "
+            f"Pixhawk差={pixhawk_offset_deg:+7.2f}deg)"
+        )
+    if not parts:
+        return header
+    return header + " | " + " | ".join(parts)
 
 
 def _motive_yaw_south_positive(yaw_ned_rad):
@@ -931,9 +1009,9 @@ def _camera_pose_at_frame_time(frame_timestamp_s):
     if pose is None:
         return None
 
-    position_ned, quaternion = pose
+    position_ned_raw, quaternion = pose
     rotation = _camera_rotation_from_motive(*quaternion)
-    position_ned = position_ned + rotation @ CAMERA_OPTICAL_OFFSET
+    position_ned = position_ned_raw + rotation @ CAMERA_OPTICAL_OFFSET
     sample_times = [sample[0] for sample in samples]
     insertion = bisect_right(sample_times, frame_timestamp_s)
     pose_timestamp_s = (
@@ -941,7 +1019,7 @@ def _camera_pose_at_frame_time(frame_timestamp_s):
         if insertion and insertion < len(sample_times)
         else sample_times[max(0, min(insertion, len(sample_times) - 1))]
     )
-    return rotation, position_ned, pose_timestamp_s
+    return rotation, position_ned, pose_timestamp_s, position_ned_raw
 
 
 def _apply_motive_camera_pose(position_ned, qx, qy, qz, qw, timestamp):
@@ -1161,8 +1239,12 @@ def get_key():
     select/read が例外を出しても、キーボード制御スレッドを落とさない。
     """
     try:
-        if select.select([sys.stdin], [], [], 0)[0]:
-            return sys.stdin.read(1)
+        readable, _, _ = select.select([sys.stdin], [], [], 0)
+        if readable:
+            try:
+                return os.read(sys.stdin.fileno(), 1).decode("ascii", errors="ignore")
+            except (io.UnsupportedOperation, AttributeError, OSError, ValueError):
+                return sys.stdin.read(1)
     except (OSError, ValueError, AttributeError):
         return None
     return None
@@ -1780,7 +1862,7 @@ def camera_to_world_xyz_motive(tvec, debug=False, camera_pose=None):
     """
     global _debug_cargo_log_time
     if camera_pose is not None:
-        R, t, _ = camera_pose
+        R, t, _ = camera_pose[:3]
         received = True
     else:
         with io_lock:
@@ -1905,6 +1987,7 @@ def monitor_vehicle(comm):
     """
     global running, gps_now, gps_origin, origin, initial_target_set, guided_mode_active, current_yaw_deg
     global current_roll_rad, current_pitch_rad, current_yaw_rad
+    global pixhawk_attitude_time_s, pixhawk_attitude_received
     global vehicle_armed_confirmed, takeoff_hold_active, takeoff_hold_xy, last_gps_position_s
     guided, armed, takeoff_sent, takeoff_reached = False, False, False, False
     start_time = 0
@@ -1985,6 +2068,8 @@ def monitor_vehicle(comm):
                     current_pitch_rad = att.pitch
                     current_yaw_rad = att.yaw
                     current_yaw_deg = (math.degrees(att.yaw) + 360) % 360
+                    pixhawk_attitude_time_s = time.time()
+                    pixhawk_attitude_received = True
                 # seq が進んだ直後を「ATTITUDE を受信した時刻」として鮮度判定に使う
                 _attitude_freshness.mark_received()
         if state.position_seq != last_position_seq:
@@ -2522,6 +2607,7 @@ def match_camera_pose(detected_ids, frame_timestamp_s, last_camera_pose_match_wa
                 R_imu_camera_to_ned,
                 camera_position_ned,
                 motive_frame_timestamp_s,
+                vehicle_position_ned,
             )
 
         if (
@@ -2855,10 +2941,12 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                         calibration_camera_rotation,
                         calibration_camera_position,
                         calibration_camera_time,
+                        no_offset_camera_position,
                     ) = frame_camera_pose
                     for (
                         name,
                         detected,
+                        no_offset_position_cam,
                         pre_offset_position,
                         pre_offset_rotation,
                         marker_position,
@@ -2867,6 +2955,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                         (
                             "hand",
                             has_id1,
+                            raw_id1_cam if has_id1 else None,
                             hand_pre_offset_position_cam if has_id1 else None,
                             hand_pre_offset_rotation_cam if has_id1 else None,
                             id1_cam,
@@ -2875,6 +2964,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                         (
                             "cargo",
                             has_cargo and not used_last_center,
+                            raw_center_cam if center_cam is not None else None,
                             cargo_pre_offset_position_cam if center_cam is not None else None,
                             cargo_pre_offset_rotation_cam if center_cam is not None else None,
                             center_cam,
@@ -2883,9 +2973,15 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                     ):
                         if (
                             detected
+                            and no_offset_position_cam is not None
                             and marker_position is not None
                             and marker_rotation is not None
                         ):
+                            no_offset_position_ned = (
+                                calibration_camera_rotation
+                                @ np.asarray(no_offset_position_cam, dtype=np.float64)
+                                + no_offset_camera_position
+                            )
                             pre_offset_position_ned = (
                                 calibration_camera_rotation
                                 @ np.asarray(pre_offset_position, dtype=np.float64)
@@ -2905,6 +3001,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                                 @ np.asarray(marker_rotation, dtype=np.float64)
                             )
                             ar_pose_updates[name] = {
+                                "no_offset_position_ned": no_offset_position_ned.tolist(),
                                 "pre_offset_position_ned": pre_offset_position_ned.tolist(),
                                 "pre_offset_quaternion_ned": list(
                                     rotation_matrix_to_quaternion_xyzw(
@@ -2924,6 +3021,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                         ar_marker_pose_log[name] = ar_pose_updates.get(
                             name,
                             {
+                                "no_offset_position_ned": [float('nan')] * 3,
                                 "pre_offset_position_ned": [float('nan')] * 3,
                                 "pre_offset_quaternion_ned": [float('nan')] * 4,
                                 "position_ned": [float('nan')] * 3,
@@ -3176,6 +3274,13 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                     )
                     motive_drone_available = motive_drone_pos_received
                     motive_camera_available = motive_camera_received
+                    pixhawk_attitude = (
+                        current_roll_rad,
+                        current_pitch_rad,
+                        current_yaw_rad,
+                        pixhawk_attitude_time_s,
+                        pixhawk_attitude_received,
+                    )
                     motive_cargo_available = (
                         motive_cargo_available
                         or motive_rigid_body_attitude_received[2]
@@ -3200,6 +3305,18 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                     for rigid_body_id, (attitude, quaternion, received)
                     in motive_attitudes.items()
                 )
+                p_roll, p_pitch, p_yaw, p_attitude_time, p_attitude_received = (
+                    pixhawk_attitude
+                )
+                if p_attitude_received:
+                    pixhawk_age_s = max(0.0, time.time() - p_attitude_time)
+                    pixhawk_attitude_text = (
+                        f"RPY[deg]=({math.degrees(p_roll):+.1f},"
+                        f"{math.degrees(p_pitch):+.1f},{math.degrees(p_yaw):+.1f}) "
+                        f"age={pixhawk_age_s:.3f}s"
+                    )
+                else:
+                    pixhawk_attitude_text = "N/A (no ATTITUDE received)"
                 ar_cam_text = ",".join(
                     f"{math.degrees(angle):.1f}" for angle in ar_attitude_cam_log
                 )
@@ -3234,12 +3351,22 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                     f"AR Position[m] hand-Cam=[{ar_hand_position_text}] "
                     f"cargo-NED=[{ar_cargo_position_text}] "
                     f"target-NED=[{ar_target_position_text}] | "
+                    f"Pixhawk {pixhawk_attitude_text} | "
                     f"Motive {motive_attitude_text} | "
                     f"Position NED[m] drone="
                     f"{motive_drone if motive_drone_available else 'N/A'} cargo="
                     f"{motive_cargo if motive_cargo_available else 'N/A'} "
                     f"camera={'received' if motive_camera_available else 'N/A'}"
                 )
+                if DEBUG_YAW:
+                    # Pixhawk yawはMAVLink ATTITUDEの生値。Motiveクォータニオン
+                    # から計算した値ではないことを、差と併記して切り分けられる
+                    # ようにする。再計算差は変換式の自己診断（常に0になるはず）。
+                    print(
+                        format_yaw_debug_line(
+                            p_yaw, p_attitude_received, motive_attitudes
+                        )
+                    )
                 last_print_time = now
                 fps_window_started = now
                 fps_frame_count = 0
@@ -3348,10 +3475,16 @@ def control_loop(comm):
         print("    機首を 180°（南）に固定している場合、m=北 は「後退」になります。")
         print("  ※ ArUco追跡動作中は、マーカー検出により目標が自動更新されます")
         print("="*60)
+        if MANUAL_RECORDING_ENABLED:
+            print("CSV待機中 (r: 記録開始 / s: 停止して保存 / q: 終了)")
         last_space_at_s = None
         while running:
             key, moved, echo = get_key(), False, None
             if key == 'q': running = False; break
+            elif MANUAL_RECORDING_ENABLED and key == 'r':
+                start_recording()
+            elif MANUAL_RECORDING_ENABLED and key == 's':
+                stop_recording()
             elif key is None:
                 # キー入力なし（通常の待機）。None を 'umhlwzt' の in 判定に渡すと
                 # TypeError でスレッドが落ちるため、明示的に何もしない。
@@ -3460,9 +3593,42 @@ def control_loop(comm):
 # カメラ座標変換ソースを記録するためのスレッドセーフ変数
 _coord_source_log = "N/A"
 
+def start_recording():
+    global recording_session
+    with recording_lock:
+        if recording_session is not None:
+            return
+        if data_records:
+            print("未保存のCSVがあります。sで保存を再試行してください。")
+            return
+        recording_session = object()
+    print("CSV記録を開始しました。sで停止して保存します。")
+
+
+def stop_recording():
+    global recording_session
+    with recording_lock:
+        was_recording = recording_session is not None
+        recording_session = None
+    if was_recording or data_records:
+        try:
+            save_csv(include_microseconds=True, exclusive=True)
+        except OSError as exc:
+            print(f"CSVの保存に失敗しました: {exc}")
+            return
+        data_records.clear()
+
+
 def record_data():
     global _coord_source_log
     while running:
+        session = None
+        if MANUAL_RECORDING_ENABLED:
+            with recording_lock:
+                session = recording_session
+            if session is None:
+                time.sleep(1 / AR_LOG_HZ)
+                continue
         with io_lock:
             positions = (gps_now.copy(), target.copy(), cargo_center_world.copy())
             tracking = (
@@ -3485,6 +3651,7 @@ def record_data():
             )
             coordinate_sources = (_coord_source_log, CAMERA_ORIENTATION_SOURCE)
             pixhawk_attitude = (current_roll_rad, current_pitch_rad, current_yaw_rad)
+            pixhawk_attitude_meta = (pixhawk_attitude_time_s, pixhawk_attitude_received)
             attitude_freshness = (_attitude_freshness.age_ms(), _attitude_freshness.is_stale())
             camera_measurements = (
                 cargo_cam_raw.copy(), hand_cam_raw.copy(),
@@ -3530,11 +3697,16 @@ def record_data():
                     *ar_marker_pose_log[name]["pre_offset_quaternion_ned"],
                 )
             ]
+            ar_pose_no_offset_log_values = [
+                component
+                for name in ("hand", "cargo")
+                for component in ar_marker_pose_log[name]["no_offset_position_ned"]
+            ]
 
             target_limits = target_limit_log.copy()
             auto_start = (auto_start_phase, auto_start_elapsed_s, auto_start_dist_m)
 
-        data_records.append(build_csv_row(
+        row = build_csv_row(
             timestamp=time.time(),
             positions=positions,
             tracking=tracking,
@@ -3551,12 +3723,26 @@ def record_data():
             attitude_freshness=attitude_freshness,
             target_limits=target_limits,
             auto_start=auto_start,
-        ))
+            pixhawk_attitude_meta=pixhawk_attitude_meta,
+            ar_no_offset_positions=ar_pose_no_offset_log_values,
+        )
+        if MANUAL_RECORDING_ENABLED:
+            with recording_lock:
+                if recording_session is session:
+                    data_records.append(row)
+        else:
+            data_records.append(row)
         time.sleep(1 / AR_LOG_HZ)
 
 
-def save_csv():
-    write_recording(CSV_DIR, data_records, MOTIVE_RIGID_BODY_IDS)
+def save_csv(*, include_microseconds=False, exclusive=False):
+    write_recording(
+        CSV_DIR,
+        data_records,
+        MOTIVE_RIGID_BODY_IDS,
+        include_microseconds=include_microseconds,
+        exclusive=exclusive,
+    )
 
 
 # ───── 終了処理 ─────
@@ -3618,7 +3804,10 @@ def finalize_shutdown(comm, control_thread=None, stream_server=None,
                 comm.stop()
         finally:
             print("\n記録終了、CSV保存中...")
-            save_csv()
+            if MANUAL_RECORDING_ENABLED:
+                stop_recording()
+            else:
+                save_csv()
             print("✓ プログラム終了")
     return control_thread_stopped
 

@@ -1,0 +1,13 @@
+[project]
+name = "rtk"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "pymavlink==2.4.50",
+    "pyserial==3.5",
+]
+
+# 非パッケージプロジェクト（mavlink_bridge.py / verify_rtcm_tcp.py 等を uv 環境で実行する）。
+# 依存は requirements_rtk_rover.txt と同値。uv.lock で固定する。
+[tool.uv]
+package = false

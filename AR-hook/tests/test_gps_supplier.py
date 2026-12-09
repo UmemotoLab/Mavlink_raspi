@@ -155,8 +155,10 @@ def test_build_gps_input_round_trips_ref_origin():
 def test_build_gps_input_normalizes_yaw_and_rejects_invalid():
     assert normalize_yaw_cdeg(None) == 0
     assert normalize_yaw_cdeg(float("nan")) == 0
+    assert normalize_yaw_cdeg(0.0) == 36000
     assert normalize_yaw_cdeg(math.radians(-90.0)) == 27000
-    assert normalize_yaw_cdeg(math.radians(360.0)) == 0
+    assert normalize_yaw_cdeg(math.radians(360.0)) == 36000
+    assert normalize_yaw_cdeg(2 * math.pi) == 36000
 
     with pytest.raises(ValueError):
         build_gps_input((0.0, 0.0, float("nan")), 0.0)
@@ -311,10 +313,10 @@ def test_supplier_rejects_invalid_pose_values():
 # ──────────────────────────────────────────────
 #  AR-hook1.py との接続
 # ──────────────────────────────────────────────
-def test_ar_hook_gps_input_is_enabled_by_default():
+def test_ar_hook_gps_input_is_disabled_by_default():
     module = _load_ar_hook()
-    assert module.GPS_INPUT_DEFAULT == 1
-    assert module.GPS_INPUT_ENABLED is True
+    assert module.GPS_INPUT_DEFAULT == 0
+    assert module.GPS_INPUT_ENABLED is False
     assert module.GPS_INPUT_SOURCE == "デフォルト"
     assert module.gps_input_supplier is None
 

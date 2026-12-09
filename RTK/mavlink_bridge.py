@@ -37,6 +37,7 @@ import os
 os.environ["MAVLINK20"] = "1"
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -63,6 +64,9 @@ DEFAULT_CONFIG = RTK_DIR / "rover_config.json"
 DEFAULT_LOG_DIR = Path.home() / "logs"
 
 # Windows 基地局の契約（引継ぎプロンプト）に合わせた Pi 側の既定値。
+# 現場の一時 IP（設定段階など）はコードに書かず、rover_config.json で上書きする。
+# LAN(有線) と Wi-Fi は別系統。基地局は LAN 側 NIC に bind したい場合のみ
+# rover_config.json の tcp_iface（例: eth0）を指定する。
 DEFAULT_SERIAL = "/dev/ttyAMA0"
 DEFAULT_BAUD = 1000000
 DEFAULT_RTCM_HOST = "192.168.137.1"
@@ -106,6 +110,57 @@ def load_config(path: Optional[str]) -> dict:
         return json.load(f)
 
 
+def resolve_local_iface_address(spec: str) -> Optional[str]:
+    """``eth0`` のような IF 名、または ``192.168.1.10`` のような IP から、
+    そのインターフェースに付いている IPv4 アドレスを返す（見つからなければ None）。
+
+    LAN(eth0) と Wi-Fi(wlan0) が同一サブネットにいる環境で誤って Wi-Fi 経由に
+    ならないよう、基地局 TCP を LAN 側アドレスに bind するために使う。
+    """
+    spec = (spec or "").strip()
+    if not spec:
+        return None
+    # IP 直指定: 自身のアドレスならそのまま使う
+    if spec.count(".") == 3:
+        for ifname in os.listdir("/sys/class/net"):
+            addrs = _ipv4_addrs_of(ifname)
+            if spec in addrs:
+                return spec
+        return None
+    if not os.path.isdir(f"/sys/class/net/{spec}"):
+        return None
+    addrs = _ipv4_addrs_of(spec)
+    return addrs[0] if addrs else None
+
+
+def _ipv4_addrs_of(ifname: str) -> List[str]:
+    """``/sys/class/net/<if>`` ではなく ``ip -4 addr show dev <if>`` から IPv4 を拾う。"""
+    try:
+        out = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "dev", ifname],
+            capture_output=True, text=True, check=False, timeout=3,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    addrs = []
+    for token in out.split():
+        if token.count(".") == 3 and token[0].isdigit():
+            addrs.append(token.split("/")[0])
+    return addrs
+
+
+def is_wireless_interface(spec: str) -> bool:
+    """``spec`` が Wi-Fi 側（/sys/class/net/<if>/wireless が存在）かどうか。"""
+    spec = (spec or "").strip()
+    iface = spec
+    if spec.count(".") == 3:
+        for ifname in os.listdir("/sys/class/net"):
+            if spec in _ipv4_addrs_of(ifname):
+                iface = ifname
+                break
+    return os.path.isdir(f"/sys/class/net/{iface}/wireless")
+
+
 def apply_config(args: argparse.Namespace, cfg: dict) -> argparse.Namespace:
     """CLI > JSON > 既定値 の優先順位で設定を確定する。
 
@@ -125,6 +180,22 @@ def apply_config(args: argparse.Namespace, cfg: dict) -> argparse.Namespace:
         args.rtcm_port if args.rtcm_port is not None
         else int(cfg.get("tcp_port", DEFAULT_RTCM_PORT))
     )
+    # LAN(有線) と Wi-Fi は別系統。基地局は LAN 側の NIC に固定できるようにする
+    # （未指定なら OS のルーティングに任せる）。
+    args.rtcm_iface = args.rtcm_iface or cfg.get("tcp_iface") or None
+    if args.rtcm_iface:
+        iface = resolve_local_iface_address(args.rtcm_iface)
+        if iface is None:
+            raise SystemExit(
+                f"REFUSE: --rtcm-iface {args.rtcm_iface} のアドレスが見つかりません"
+                "（ip -4 addr で eth0 の IP を確認してください）。")
+        if is_wireless_interface(str(args.rtcm_iface)):
+            raise SystemExit(
+                f"REFUSE: {args.rtcm_iface} は Wi-Fi（別系統）です。"
+                "基地局は有線 LAN 側のインターフェースを指定してください。")
+        args.rtcm_local_addr = iface
+    else:
+        args.rtcm_local_addr = None
     args.log_dir = args.log_dir or cfg.get("log_dir") or str(DEFAULT_LOG_DIR)
     args.log_enabled = False if args.no_log else bool(cfg.get("log_enabled", True))
     args.forward = False if args.no_forward else bool(cfg.get("mavlink_forward", True))
@@ -383,6 +454,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="GCS UDP port (default: 14550)")
     parser.add_argument("--rtcm-host", default=None,
                         help="Windows base TCP host (default: 192.168.137.1)")
+    parser.add_argument("--rtcm-iface", default=None,
+                        help="Bind the RTCM TCP socket to this local interface/IP "
+                             "(e.g. eth0 or 192.168.1.10). LAN only, never wlan0")
     parser.add_argument("--rtcm-port", type=int, default=None,
                         help="Windows base TCP port (default: 2101)")
     parser.add_argument("--log-dir", default=None,
@@ -415,6 +489,8 @@ def main() -> int:
         print(f"  config         : {Path(args.config).expanduser()}")
         print(f"  Pixhawk Serial : {args.serial} @ {args.baud} bps (RTS/CTS: {args.rtscts})")
         print(f"  Base Station   : {args.rtcm_host}:{args.rtcm_port} (TCP, read-only)")
+        print(f"  RTCM local IF  : {args.rtcm_iface or 'auto'} "
+              f"(bind: {args.rtcm_local_addr or 'none'}, LAN only)")
         print(f"  MAVLink UDP    : {'forward -> %s:%d' % (args.target_host, args.target_port) if args.forward else 'disabled'}")
         print(f"  Logging        : {'enabled -> %s' % Path(args.log_dir).expanduser() if args.log_enabled else 'disabled'}")
         print(f"  MAVLink 2.0    : {os.environ.get('MAVLINK20') == '1'}")
@@ -441,6 +517,8 @@ def main() -> int:
     print(f"  Pixhawk Serial : {args.serial} @ {args.baud} bps (RTS/CTS: {args.rtscts})")
     print(f"  MAVLink UDP    : {'forward -> %s:%d' % (args.target_host, args.target_port) if args.forward else 'disabled'}")
     print(f"  Base Station   : {args.rtcm_host}:{args.rtcm_port} (TCP, read-only)")
+    print(f"  RTCM local IF  : {args.rtcm_iface or 'auto'} "
+          f"(bind: {args.rtcm_local_addr or 'none'}, LAN only)")
     print(f"  RTCM3 log      : {rtcm_path if rtcm_path else 'disabled'}")
     print(f"  Fix CSV        : {csv_path if csv_path else 'disabled'}")
     print("=" * 66)
@@ -592,6 +670,11 @@ def main() -> int:
                 print(f"[RTCM] Connecting to Base Station {args.rtcm_host}:{args.rtcm_port}...")
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp_sock:
                     tcp_sock.settimeout(5.0)
+                    if getattr(args, "rtcm_local_addr", None):
+                        # LAN(有線) 側 NIC に固定して、Wi-Fi(別系統) 経由を防ぐ
+                        tcp_sock.bind((args.rtcm_local_addr, 0))
+                        print(f"[RTCM] Local bind {args.rtcm_local_addr} "
+                              f"(iface: {args.rtcm_iface}, LAN only)")
                     tcp_sock.connect((args.rtcm_host, args.rtcm_port))
                     print("[RTCM] Connected! Starting MAVLink injection & logging...")
                     buf = bytearray()

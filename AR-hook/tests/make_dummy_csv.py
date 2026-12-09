@@ -3,7 +3,7 @@
 """AR-hook が出力する CSV と同じ列構成のダミーログを生成する（ハードウェア不要）。
 
 目的:
-  * AR-hook1.py の save_csv() が書く 173 列を、追加列（Attitude_Age_ms /
+  * AR-hook1.py の save_csv() が書く 181 列を、追加列（Attitude_Age_ms /
     Attitude_Stale / Target_* クランプ作動フラグ / Auto_Start_*）も含めて
     そのまま再現する。
   * 既存の解析・校正スクリプト（calibrate_camera_optical_offset.py /
@@ -321,6 +321,16 @@ def build_header():
         'Auto_Start_Phase',
         'Auto_Start_Elapsed_s',
         'Auto_Start_Dist_m',
+    ])
+    # main 統合: Pixhawk ATTITUDE 受信メタデータ・オフセット適用前 AR NED 位置（末尾追加）
+    header.extend([
+        'Pixhawk_Attitude_Time_s',
+        'Pixhawk_Attitude_Received',
+        *[
+            f'AR_{name}_NoOffset_{axis}_NED_m'
+            for name in AR_NAMES
+            for axis in ("X", "Y", "Z")
+        ],
     ])
     return header
 
@@ -809,6 +819,21 @@ def build_row(index, start_epoch, hz, orientation_source, simulator, rng):
     row['Auto_Start_Phase'] = 'DISABLED'
     row['Auto_Start_Elapsed_s'] = 0.0
     row['Auto_Start_Dist_m'] = nan
+    # main 統合: Pixhawk ATTITUDE 受信メタデータ・オフセット適用前 AR NED 位置
+    if index >= 3:
+        row['Pixhawk_Attitude_Time_s'] = (
+            start_epoch + t - attitude_age_ms / 1000.0
+        )
+        row['Pixhawk_Attitude_Received'] = 1
+    else:
+        row['Pixhawk_Attitude_Time_s'] = nan
+        row['Pixhawk_Attitude_Received'] = 0
+    for name in AR_NAMES:
+        no_offset_pos = (
+            ar[name]["pre_offset_position"] if detected else (nan, nan, nan)
+        )
+        for axis, value in zip("XYZ", no_offset_pos):
+            row[f'AR_{name}_NoOffset_{axis}_NED_m'] = value
     return row
 
 

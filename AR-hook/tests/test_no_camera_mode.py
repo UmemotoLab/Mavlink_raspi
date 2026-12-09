@@ -13,7 +13,7 @@
         メインスレッドで実行する
       - monitor_vehicle / control_loop / record_data / GPS_INPUT は従来どおり
   * 既定（環境変数なし・フラグなし）は従来動作のまま（回帰）
-  * CVS の列数・順序が変わらない（test_csv_compat.py と同じ 173 列）
+  * CVS の列数・順序が変わらない（test_csv_compat.py と同じ 181 列）
 
 実行:
     cd AR-hook
@@ -318,12 +318,12 @@ def _run_main(module, argv=None, camera_choice="2"):
     return state
 
 
-# ───── 1. 既定はカメラ無し（CAMERA_ENABLED_DEFAULT = False）─────
-def test_no_camera_is_enabled_by_default():
+# ───── 1. 既定はカメラ有効（CAMERA_ENABLED_DEFAULT = True）─────
+def test_no_camera_is_disabled_by_default():
     module = _load_module()
-    assert module.CAMERA_ENABLED_DEFAULT is False
+    assert module.CAMERA_ENABLED_DEFAULT is True
     assert module.NO_CAMERA_ENV_VAR == "AR_HOOK_NO_CAMERA"
-    assert module.NO_CAMERA_ENABLED is True
+    assert module.NO_CAMERA_ENABLED is False
     assert module.NO_CAMERA_SOURCE == "デフォルト"
     args = module.build_arg_parser().parse_args([])
     assert args.no_camera is False
@@ -362,7 +362,7 @@ def test_env_false_values_keep_camera_enabled(value):
 
 def test_env_empty_value_falls_back_to_default():
     module = _load_module({"AR_HOOK_NO_CAMERA": "  "})
-    assert module.NO_CAMERA_ENABLED is True
+    assert module.NO_CAMERA_ENABLED is False
     assert module.NO_CAMERA_SOURCE == "デフォルト"
 
 
@@ -459,15 +459,15 @@ def test_main_flag_enables_no_camera_even_if_env_is_zero():
     assert state.camera_calls == []
 
 
-def test_main_default_skips_camera_prompt_and_uses_wait_loop():
-    """既定（CAMERA_ENABLED_DEFAULT=False）では引数なしでもカメラ無しモードで起動する。"""
+def test_main_default_runs_camera_prompt_and_tracker():
+    """既定（CAMERA_ENABLED_DEFAULT=True）では引数なしでカメラ映像プロンプトと追従ループを通る。"""
     module = _load_module()
-    state = _run_main(module)
+    state = _run_main(module, camera_choice="2")
 
-    assert state.camera_prompts == 0
-    assert "ℹ カメラ追従: 無効（AR_HOOK_NO_CAMERA=デフォルト。" in state.output
-    assert state.camera_calls == []
-    assert len(state.wait_loop_calls) == 1
+    assert state.camera_prompts == 1
+    assert "ℹ カメラ追従: 無効" not in state.output
+    assert len(state.camera_calls) == 1
+    assert state.wait_loop_calls == []
     assert state.stream_starts == 0
 
 
@@ -636,7 +636,7 @@ def test_csv_columns_are_unchanged_in_no_camera_mode(tmp_path):
         rows = list(csv.reader(csv_file))
 
     expected_header = test_csv_compat.ar_hook_header()
-    assert len(expected_header) == 173
+    assert len(expected_header) == 181
     assert rows[0] == expected_header, "CSV の列・順序が変わっています"
     assert len(rows) == 2, rows
     assert len(rows[1]) == len(expected_header)

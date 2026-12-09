@@ -3,3 +3,4 @@ AR-hook/__pycache__/AR-hook1.cpython-311.pyc
 __pycache__/
 *.pyc
 .venv/
+.DS_Store

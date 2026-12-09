@@ -1,8 +1,13 @@
-"""Focused test for RTK/setup_RTK_V2.py (no hardware needed).
+"""Focused test for RTK/setup_RTK_V2.py と RTK/setup_RTK_V3.py (no hardware needed).
+
+2 バージョンを同一テストで検証する:
+- V2 = 前回実機で動作した安定版（157項目）
+- V3 = V2 を基点に PID / Observer ゲインを変更したベータ版（158項目）
 
 Complete profile: 157 items with key set identical to
 EKF/setup_EKF_Observer5.py; value diff limited to 11 items
-(9 GPS/CAN/compass/yaw items + 2 PSC gains).
+(9 GPS/CAN/compass/yaw items + 2 PSC gains) — これは V2 の契約。
+V3 は PID/Observer 値が変わるため、値の一致は V2 のみで検証する。
 Checks against RTK/archive/setup_RTK_V1.py (DroneCAN + 外付コンパス2方位の正典)
 and /home/taki/Downloads/Full-Params_ekf_V2.param:
 1. Key sets match Observer5 (157); diff limited to 11 declared items.
@@ -44,9 +49,23 @@ import tempfile
 import time
 
 REPO = os.path.dirname(os.path.abspath(__file__))
-RTKV2 = os.path.join(REPO, "setup_RTK_V2.py")
+RTK_V2 = os.path.join(REPO, "setup_RTK_V2.py")
+RTK_V3 = os.path.join(REPO, "setup_RTK_V3.py")
+# モジュール変数。両バージョンを同一テストで回すため with_rtk() で差し替える。
+RTKV2 = RTK_V2
 OBS5 = os.path.join(REPO, "..", "EKF", "setup_EKF_Observer5.py")
 V2 = "/home/taki/Downloads/Full-Params_ekf_V2.param"
+
+
+def with_rtk(path, fn):
+    """RTKV2 を path に差し替えて fn() を実行する（テストを V2/V3 両対応にする）。"""
+    global RTKV2
+    prev = RTKV2
+    RTKV2 = path
+    try:
+        return fn()
+    finally:
+        RTKV2 = prev
 
 
 def load_params(path):
@@ -213,36 +232,42 @@ def test_canon_matches_v1_dronecan():
 
 
 def test_no_cfg_params():
-    params = load_params(RTKV2)
-    bad = [n for n in params if n.startswith("CFG_")]
-    assert not bad, f"CFG_* present (must never write CFG to F9P): {bad}"
-    src = open(RTKV2, encoding="utf-8").read()
-    assert "CFG_" not in src.replace("CFG_*", "").replace("CFG保存", ""), "CFG_ reference remains"
+    def _check():
+        params = load_params(RTKV2)
+        bad = [n for n in params if n.startswith("CFG_")]
+        assert not bad, f"CFG_* present (must never write CFG to F9P): {bad}"
+        src = open(RTKV2, encoding="utf-8").read()
+        assert "CFG_" not in src.replace("CFG_*", "").replace("CFG保存", ""), "CFG_ reference remains"
+    for path in (RTK_V2, RTK_V3):
+        with_rtk(path, _check)
 
 
 def test_no_gcs_rtk_tools_calls():
     # Strip the module docstring and comments: prose mentions of the
     # prohibition are fine; only code-level direct calls are forbidden.
-    src = open(RTKV2, encoding="utf-8").read()
-    tree = ast.parse(src)
-    body = "\n".join(
-        ast.get_source_segment(src, n) or ""
-        for n in tree.body
-        if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
-    )
-    body = re.sub(r"#.*", "", body)
-    for token in ("rtk_tools", "rtcm_injector", "gcs/ops", "gcs.ops",
-                  "from gcs", "import gcs", "os.system"):
-        assert token not in body, f"direct call reference remains: {token}"
-    # subprocess は mavlink-bridge の systemctl 制御 (_sudo_systemctl) だけに限定する。
-    # GCS/RTK パイプラインの外部呼び出しに使われていないことを関数単位で確認する。
-    users = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            seg = ast.get_source_segment(src, node) or ""
-            if "subprocess" in seg:
-                users.add(node.name)
-    assert users <= {"_sudo_systemctl"}, f"unexpected subprocess use: {sorted(users)}"
+    def _check():
+        src = open(RTKV2, encoding="utf-8").read()
+        tree = ast.parse(src)
+        body = "\n".join(
+            ast.get_source_segment(src, n) or ""
+            for n in tree.body
+            if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
+        )
+        body = re.sub(r"#.*", "", body)
+        for token in ("rtk_tools", "rtcm_injector", "gcs/ops", "gcs.ops",
+                      "from gcs", "import gcs", "os.system"):
+            assert token not in body, f"direct call reference remains: {token}"
+        # subprocess は mavlink-bridge の systemctl 制御 (_sudo_systemctl) だけに限定する。
+        # GCS/RTK パイプラインの外部呼び出しに使われていないことを関数単位で確認する。
+        users = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                seg = ast.get_source_segment(src, node) or ""
+                if "subprocess" in seg:
+                    users.add(node.name)
+        assert users <= {"_sudo_systemctl"}, f"unexpected subprocess use: {sorted(users)}"
+    for path in (RTK_V2, RTK_V3):
+        with_rtk(path, _check)
 
 
 def test_injector_archived():
@@ -275,34 +300,37 @@ def test_no_preflight_storage():
 
 
 def test_no_misleading_eeprom_message():
-    src = open(RTKV2, encoding="utf-8").read()
-    assert "EEPROMへの保存成功" not in src
-    assert "EEPROMに保存されました" not in src
-    assert "RAM内に設定されていますが" not in src
-    assert "再保存" not in src
-    assert "電源再投入後の保持は未検証" in src, "再投入未検証の明記がない"
+    for path in (RTK_V2, RTK_V3):
+        src = open(path, encoding="utf-8").read()
+        assert "EEPROMへの保存成功" not in src
+        assert "EEPROMに保存されました" not in src
+        assert "RAM内に設定されていますが" not in src
+        assert "再保存" not in src
+        assert "電源再投入後の保持は未検証" in src, "再投入未検証の明記がない"
 
 
 def test_write_is_default_and_check_flag_is_readonly():
-    src = open(RTKV2, encoding="utf-8").read()
-    assert "WRITE_MODE = not args.check" in src, "引数なしの既定が書き込みになっていない"
-    for flag in ('"--check"', '"--write"', '"--write-all"', '"--only"', '"--skip"', '"--force"'):
-        assert flag in src, f"{flag} がない"
-    assert "USB接続を行いますか" not in src, "対話プロンプトが残っている"
-    assert "ask=input" not in src, "対話入力が残っている"
-    r = subprocess.run([sys.executable, RTKV2, "--help"], capture_output=True, text=True, timeout=30)
-    assert r.returncode == 0, r.stderr
-    for flag in ("--write", "--check", "--write-all", "--only", "--skip"):
-        assert flag in r.stdout, f"{flag} が --help にない"
+    for path in (RTK_V2, RTK_V3):
+        src = open(path, encoding="utf-8").read()
+        assert "WRITE_MODE = not args.check" in src, "引数なしの既定が書き込みになっていない"
+        for flag in ('"--check"', '"--write"', '"--write-all"', '"--only"', '"--skip"', '"--force"'):
+            assert flag in src, f"{flag} がない"
+        assert "USB接続を行いますか" not in src, "対話プロンプトが残っている"
+        assert "ask=input" not in src, "対話入力が残っている"
+        r = subprocess.run([sys.executable, path, "--help"], capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stderr
+        for flag in ("--write", "--check", "--write-all", "--only", "--skip"):
+            assert flag in r.stdout, f"{flag} が --help にない"
 
 
 def test_armed_guard_before_write():
-    src = open(RTKV2, encoding="utf-8").read()
-    assert "def is_armed(" in src, "armed 判定関数がない"
-    assert "motors_armed" in src or "MAV_MODE_FLAG_SAFETY_ARMED" in src, "HEARTBEAT の armed 判定がない"
-    assert "if is_armed():" in src, "書き込み前の armed ガードがない"
-    assert "armed を検出しました" in src, "armed 中止メッセージがない"
-    assert "--force" in src
+    for path in (RTK_V2, RTK_V3):
+        src = open(path, encoding="utf-8").read()
+        assert "def is_armed(" in src, "armed 判定関数がない"
+        assert "motors_armed" in src or "MAV_MODE_FLAG_SAFETY_ARMED" in src, "HEARTBEAT の armed 判定がない"
+        assert "if is_armed():" in src, "書き込み前の armed ガードがない"
+        assert "armed を検出しました" in src, "armed 中止メッセージがない"
+        assert "--force" in src
 
 
 def test_write_targets_are_diff_only_by_default():
@@ -361,19 +389,27 @@ def test_dated_confirmation_todo_present():
 
 
 def test_uart_stops_bridge_and_restores():
-    """UART 接続時は mavlink-bridge を一時停止し、終了時に自動復帰する実装であること。"""
-    src = open(RTKV2, encoding="utf-8").read()
-    assert "AUTO_STOP_BRIDGE = not args.no_stop_bridge" in src, "自動停止の既定が無効"
-    for token in ("def find_port_holders(", "def stop_bridge_temporarily(",
+    """UART 接続時は mavlink-bridge を一時停止し、終了時に自動復帰する実装であること。
+
+    V2 / V3 の両方で同一の接続制御を持つことを検証する。
+    """
+    def _check():
+        src = open(RTKV2, encoding="utf-8").read()
+        assert "AUTO_STOP_BRIDGE = not args.no_stop_bridge" in src, "自動停止の既定が無効"
+        for token in ("def find_port_holders(", "def stop_bridge_temporarily(",
                   "def restore_bridge(", "atexit.register(restore_bridge)",
                   "signal.SIGINT", "release_serial_port(dev)",
                   '"--stop-bridge"', '"--no-stop-bridge"'):
-        assert token in src, f"{token} がない"
-    # 接続（mavlink_connection）より前にポート解放処理を呼ぶ
-    assert src.index("release_serial_port(dev)") < src.index(
-        "master = mavutil.mavlink_connection("), "接続前の解放処理がない"
-    # パラメータ値は従来どおり（この仕組みで値は変えない）
-    params = load_params(RTKV2)
+            assert token in src, f"{token} がない"
+        # 接続（mavlink_connection）より前にポート解放処理を呼ぶ
+        assert src.index("release_serial_port(dev)") < src.index(
+            "master = mavutil.mavlink_connection("), "接続前の解放処理がない"
+
+    for path in (RTK_V2, RTK_V3):
+        with_rtk(path, _check)
+
+    # V2 はこの仕組みでパラメータ値が変わっていないこと（安定版の不変性）
+    params = load_params(RTK_V2)
     assert len(params) == 157
     assert params["PSC_NE_POS_P"][:2] == (1.0, "AP_Float")
     assert params["PSC_D_VEL_D"][:2] == (0.015, "AP_Float")
@@ -382,6 +418,9 @@ def test_uart_stops_bridge_and_restores():
 
 def test_find_port_holders_detects_open_fd():
     """find_port_holders が同一プロセスの open FD を検出できること（実機不要）。"""
+    if not os.path.isdir("/proc"):
+        print("SKIP test_find_port_holders_detects_open_fd (/proc not available)")
+        return
     find_port_holders = load_bridge_helpers()
     fh = tempfile.NamedTemporaryFile(delete=False)
     fh.close()
@@ -392,6 +431,68 @@ def test_find_port_holders_detects_open_fd():
         assert find_port_holders("/dev/ttyDOESNOTEXIST") == []
     finally:
         os.unlink(fh.name)
+
+
+def test_v3_is_beta_with_pid_changes():
+    """V3 は V2 を基点に PID / Observer ゲインを変えたベータ版であること。
+
+    - V2 は 157 項目・前回動作値のまま（安定版なので変更しない）
+    - V3 は 158 項目（OBS_PHASE_RLL / OBS_PHASE_PIT を追加）
+    - V3 の PID / Observer 値は V2 と意図的に異なる
+    - RTK 接続の核心（GPS/CAN/方位/安全三種）は V2 と同一であること
+    """
+    v2 = load_params(RTK_V2)
+    v3 = load_params(RTK_V3)
+
+    # 項目数
+    assert len(v2) == 157, f"V2 (stable) changed? {len(v2)}"
+    assert len(v3) == 158, f"V3 (beta) changed? {len(v3)}"
+    assert set(v3) - set(v2) == {"OBS_PHASE_RLL", "OBS_PHASE_PIT"}, set(v3) - set(v2)
+
+    # V3 のベータ値（PID / Observer）
+    assert v3["PSC_NE_POS_P"][:2] == (4.0, "AP_Float")
+    assert v3["PSC_NE_VEL_P"][:2] == (5.0, "AP_Float")
+    assert v3["ATC_RAT_RLL_P"][:2] == (0.05, "AP_Float")
+    assert v3["ATC_RAT_PIT_P"][:2] == (0.05, "AP_Float")
+    assert v3["ATC_RAT_RLL_D"][:2] == (0.003, "AP_Float")
+    assert v3["ATC_RAT_PIT_D"][:2] == (0.003, "AP_Float")
+    assert v3["OBS_CORR_GAIN"][:2] == (0.3, "AP_Float")
+    assert v3["OBS_W_FREEZE"][:2] == (1, "AP_Int8")
+    assert v3["OBS_EKF_W_INIT"][:2] == (3.3929, "AP_Float")
+
+    # V2 の安定値（前回実機で動作した値）
+    assert v2["PSC_NE_POS_P"][:2] == (1.0, "AP_Float")
+    assert v2["PSC_NE_VEL_P"][:2] == (6.0, "AP_Float")
+    assert v2["ATC_RAT_RLL_P"][:2] == (0.04, "AP_Float")
+    assert v2["ATC_RAT_PIT_P"][:2] == (0.05, "AP_Float")
+    assert v2["OBS_CORR_GAIN"][:2] == (0.0, "AP_Float")
+    assert v2["OBS_W_FREEZE"][:2] == (0, "AP_Int8")
+
+    # RTK 接続の核心は両者で同一（V3 が RTK として成立することの担保）
+    for key in ("GPS1_TYPE", "GPS2_TYPE", "GPS_INJECT_TO", "CAN_P1_DRIVER",
+                "CAN_D1_PROTOCOL", "EK3_SRC1_YAW", "COMPASS_USE", "COMPASS_USE2",
+                "COMPASS_LEARN", "SERIAL1_BAUD",
+                "GPS_AUTO_CONFIG", "GPS_SAVE_CFG", "GPS1_GNSS_MODE"):
+        assert v3[key][:2] == v2[key][:2], f"V3 が RTK 核心項目を変えている: {key}"
+
+
+def test_v3_docstring_declares_beta():
+    """V3 の docstring がベータであることと V2 との関係を明示していること。"""
+    src = open(RTK_V3, encoding="utf-8").read()
+    head = src.split('"""')[1]
+    assert "setup_RTK_V3" in head, "V3 の docstring が V2 のまま"
+    assert "ベータ" in head, "ベータである旨の記載がない"
+    assert "setup_RTK_V2.py" in head, "V2 (安定版) との関係の記載がない"
+
+
+def test_both_versions_accept_cli():
+    """V2 / V3 の両方が引数解析を通過できること（ハードウェア不要）。"""
+    for path in (RTK_V2, RTK_V3):
+        assert os.path.isfile(path), f"{os.path.basename(path)} がない"
+        r = subprocess.run([sys.executable, path, "--help"],
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, f"{os.path.basename(path)} --help failed: {r.stderr[-300:]}"
+        assert "--check" in r.stdout
 
 
 if __name__ == "__main__":

@@ -81,13 +81,14 @@ def gps_week_and_time_ms(unix_time_s):
 
 
 def normalize_yaw_cdeg(yaw_rad):
-    """NED yaw [rad] を GPS_INPUT の centidegree（0〜35999）へ正規化する。"""
+    """NED yaw [rad] を GPS_INPUT の centidegree（1〜36000、0は不明、真北0°は36000）へ正規化する。"""
     if yaw_rad is None:
         return 0
     yaw_rad = float(yaw_rad)
     if not math.isfinite(yaw_rad):
         return 0
-    return int(round((math.degrees(yaw_rad) % 360.0) * 100.0)) % 36000
+    wrapped = int(round((math.degrees(yaw_rad) % 360.0) * 100.0)) % 36000
+    return 36000 if wrapped == 0 else wrapped
 
 
 @dataclass(frozen=True)

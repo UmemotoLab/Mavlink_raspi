@@ -115,6 +115,14 @@ def csv_header(motive_rigid_body_ids):
         'Auto_Start_Phase',
         'Auto_Start_Elapsed_s',
         'Auto_Start_Dist_m',
+        # ✅ 新規追加：main統合分（Pixhawk ATTITUDE 受信メタデータ・オフセット適用前 AR NED 位置）
+        'Pixhawk_Attitude_Time_s',
+        'Pixhawk_Attitude_Received',
+        *[
+            f'AR_{name}_NoOffset_{axis}_NED_m'
+            for name in ("Hand", "Cargo")
+            for axis in ("X", "Y", "Z")
+        ],
     ]
 
 
@@ -123,12 +131,15 @@ def build_csv_row(
     coordinate_sources, pixhawk_attitude, camera_measurements,
     motive_attitude_available, marker_poses, attitude_freshness,
     target_limits, auto_start,
+    pixhawk_attitude_meta=(float('nan'), False),
+    ar_no_offset_positions=(float('nan'),) * 6,
 ):
     """取得済みの状態を csv_header() と同じ順序で 1 行にまとめる。"""
     gps, target, cargo = positions
     cargo_detected, hand_detected, *tracking_measurements = tracking
     camera_position, camera_received, camera_quaternion, camera_time, camera_rotation = motive_camera
     attitude_age_ms, attitude_stale = attitude_freshness
+    pixhawk_attitude_time_s, pixhawk_attitude_received = pixhawk_attitude_meta
     return [
         timestamp,
         gps["x"], gps["y"], gps["z"],
@@ -156,16 +167,28 @@ def build_csv_row(
         int(bool(target_limits["decay_active"])),
         target_limits["source"],
         *auto_start,
+        pixhawk_attitude_time_s,
+        int(bool(pixhawk_attitude_received)),
+        *ar_no_offset_positions,
     ]
 
 
-def write_recording(csv_dir, data_records, motive_rigid_body_ids):
+def write_recording(
+    csv_dir,
+    data_records,
+    motive_rigid_body_ids,
+    *,
+    include_microseconds=False,
+    exclusive=False,
+):
     if not data_records:
         print("⚠ 記録なし")
         return
-    now = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d_%H%M%S")
+    fmt = "%Y%m%d_%H%M%S_%f" if include_microseconds else "%Y%m%d_%H%M%S"
+    now = datetime.now(timezone(timedelta(hours=9))).strftime(fmt)
     path = csv_dir / f"{now}_1.csv"
-    with path.open("w", newline="") as file:
+    mode = "x" if exclusive else "w"
+    with path.open(mode, newline="") as file:
         writer = csv.writer(file)
         writer.writerow(csv_header(motive_rigid_body_ids))
         writer.writerows(data_records)

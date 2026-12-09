@@ -97,7 +97,7 @@ SPACE_TAKEOFF_EXTRA_WAIT_S = 1.0  # 追加キー投入後、再送が無いこ�
 # ── disarm（終了と CSV 保存）──
 DISARM_TRIGGER_DELAY_S = 4.0      # 記録を数秒取ってから disarm する
 DISARM_EXIT_TIMEOUT_S = 20.0
-CSV_EXPECTED_COLUMNS = 173        # save_csv() のヘッダ列数（Auto_Start_* の 3 列を含む）
+CSV_EXPECTED_COLUMNS = 181        # save_csv() のヘッダ列数（Auto_Start_* の 3 列 + main 統合 8 列を含む）
 CSV_MIN_ROWS = 5
 
 # ── auto_start（離陸後に開始位置へ自動移動 → TRACK）──

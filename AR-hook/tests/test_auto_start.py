@@ -409,7 +409,9 @@ def test_disarm_and_running_false_abort_movement():
 
 
 def test_csv_records_disabled_phase_at_the_tail():
-    """無効時も CSV は 173 列で、末尾 3 列が DISABLED / 0 / nan になる。"""
+    """無効時も CSV は 181 列で、Auto_Start_* 列が DISABLED / 0 / nan になる。"""
+    from ar_hook_recording import csv_header
+
     clock = FakeClock(0.0)
     module = _load_module({}, clock)
     real_sleep = clock.sleep
@@ -424,10 +426,11 @@ def test_csv_records_disabled_phase_at_the_tail():
     _call_silently(module.record_data)
     assert len(module.data_records) == 1, len(module.data_records)
     row = module.data_records[0]
-    assert len(row) == 173, len(row)
-    assert row[-3] == "DISABLED"
-    assert row[-2] == 0.0
-    assert math.isnan(row[-1])
+    header = csv_header(module.MOTIVE_RIGID_BODY_IDS)
+    assert len(row) == 181, len(row)
+    assert row[header.index("Auto_Start_Phase")] == "DISABLED"
+    assert row[header.index("Auto_Start_Elapsed_s")] == 0.0
+    assert math.isnan(row[header.index("Auto_Start_Dist_m")])
 
 
 # ───── 5. 環境変数 ─────
