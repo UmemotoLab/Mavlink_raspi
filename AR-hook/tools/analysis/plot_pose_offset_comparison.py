@@ -37,8 +37,8 @@ ATTITUDE_Y_RANGES_DEG = {
 }
 
 TARGETS = {
-    "hand": ("Hand", 1, "hand / AR ID1 vs Motive RB1"),
-    "cargo": ("Cargo", 2, "cargo / AR ID2-5 vs Motive RB2"),
+    "hand": ("Hand", 2, "hand / AR ID1 vs Motive RB2"),
+    "cargo": ("Cargo", 3, "cargo / AR ID2-5 vs Motive RB3"),
 }
 POSITION_AXES = ("N", "E", "D")
 POSITION_COLUMNS = ("X", "Y", "Z")
@@ -92,14 +92,14 @@ def _quaternion_rpy_degrees(quaternion):
     return tuple(math.degrees(angle) for angle in (roll, pitch, yaw))
 
 
-def _read_csv(path):
+def _read_csv(path, targets=TARGETS):
     with path.open("r", newline="", encoding="utf-8-sig") as csv_file:
         reader = csv.DictReader(csv_file)
         rows = list(reader)
         columns = set(reader.fieldnames or ())
 
     required = {"Time_s"}
-    for prefix, rigid_body_id, _ in TARGETS.values():
+    for prefix, rigid_body_id, _ in targets.values():
         required.update({
             f"AR_{prefix}_Pose_Received",
             f"AR_{prefix}_X_NED_m",
@@ -135,8 +135,8 @@ def _read_csv(path):
     return rows
 
 
-def _series_for_target(rows, target_key, start_time):
-    prefix, rigid_body_id, _ = TARGETS[target_key]
+def _series_for_target(rows, target_key, start_time, targets=TARGETS):
+    prefix, rigid_body_id, _ = targets[target_key]
     motive_samples = {}
     for row in rows:
         if row.get(f"Motive_RB{rigid_body_id}_Pose_Received") != "1":
@@ -379,10 +379,17 @@ def main(argv=None):
     parser.add_argument(
         "--no-show", action="store_true", help="画面表示せずPNGだけ保存する"
     )
+    parser.add_argument("--legacy-rb-layout", action="store_true", help="Use RB1/RB2 for hand/cargo in old CSVs")
     args = parser.parse_args(argv)
+    targets = TARGETS
+    if args.legacy_rb_layout:
+        targets = {
+            key: (prefix, body_id - 1, title.replace(f"RB{body_id}", f"RB{body_id - 1}"))
+            for key, (prefix, body_id, title) in TARGETS.items()
+        }
 
     try:
-        rows = _read_csv(args.csv)
+        rows = _read_csv(args.csv, targets)
     except (OSError, UnicodeError, csv.Error, ValueError) as exc:
         parser.error(f"CSVを読み込めません ({args.csv}): {exc}")
     timestamps = []
@@ -404,9 +411,9 @@ def main(argv=None):
     )
     try:
         for target_key in selected_targets:
-            _, _, target_title = TARGETS[target_key]
+            _, _, target_title = targets[target_key]
             times, position_series, attitude_series = _series_for_target(
-                rows, target_key, start_time
+                rows, target_key, start_time, targets
             )
             for is_attitude, series, suffix in (
                 (False, position_series, "position"),

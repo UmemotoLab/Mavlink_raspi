@@ -30,7 +30,7 @@ from calibrate_marker_pose_offsets import (
 )
 
 
-TARGETS = (("Hand", 1), ("Cargo", 2))
+TARGETS = (("Hand", 2), ("Cargo", 3))
 MOUNT_CV_TO_BODY_DOWN = np.array(
     [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
 )
@@ -88,7 +88,7 @@ def _collect(path, max_gap_s, source):
         columns = set(reader.fieldnames or ())
     required = {"Camera_Orientation_Source"}
     if source == "motive":
-        required |= {"Motive_RB3_Pose_Received", "Motive_RB3_Pose_Time_s"}
+        required |= {"Motive_RB1_Pose_Received", "Motive_RB1_Pose_Time_s"}
     else:
         required |= {"Pixhawk_Roll_rad", "Pixhawk_Pitch_rad", "Pixhawk_Yaw_rad"}
     for bid in (1, 2, 3):
@@ -97,7 +97,7 @@ def _collect(path, max_gap_s, source):
             required |= {f"Motive_RB{bid}_Pose_Q{a}" for a in "XYZW"}
             required |= {f"Motive_RB{bid}_Pose_Received", f"Motive_RB{bid}_Pose_Time_s"}
     if source == "motive":
-        required |= {f"Motive_RB3_Pose_Q{a}" for a in "XYZW"}
+        required |= {f"Motive_RB1_Pose_Q{a}" for a in "XYZW"}
     for name, _ in TARGETS:
         required |= {f"AR_{name}_Pose_Received", f"AR_{name}_Camera_Pose_Time_s"}
         required |= {f"AR_{name}_PreOffset_{a}_NED_m" for a in "XYZ"}
@@ -108,7 +108,7 @@ def _collect(path, max_gap_s, source):
 
     histories = {bid: _histories(rows, bid) for bid in (1, 2)}
     if source == "motive":
-        histories[3] = _histories(rows, 3)
+        histories[1] = _histories(rows, 1)
     records = []
     for row in rows:
         if row.get("Camera_Orientation_Source") != source:
@@ -124,7 +124,7 @@ def _collect(path, max_gap_s, source):
                 if target_pose is None:
                     continue
                 if source == "motive":
-                    camera_pose = interpolate_pose(histories[3], t, max_gap_s)
+                    camera_pose = interpolate_pose(histories[1], t, max_gap_s)
                     if camera_pose is None:
                         continue
                     _, camera_q = camera_pose

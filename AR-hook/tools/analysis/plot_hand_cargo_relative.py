@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Plot Hand-to-Cargo relative position and distance from an AR-hook CSV.
 
-AR series use W/NED positions from one camera frame. Motive RB1 and RB2
+AR series use W/NED positions from one camera frame. Motive RB2 and RB3
 positions are interpolated using the camera timestamp expressed in the Motive
 clock domain before differencing.
 """
@@ -123,7 +123,7 @@ def _interpolate_motive(rows, rigid_body_id, query_times, max_gap_s):
     return output
 
 
-def _load_no_offset_relative_tracks(path, max_gap_s):
+def _load_no_offset_relative_tracks(path, max_gap_s, rigid_body_ids=(2, 3)):
     """Load AR NED positions logged before camera/marker position offsets."""
     rows, fields = _read_rows(path)
     required = {
@@ -164,8 +164,8 @@ def _load_no_offset_relative_tracks(path, max_gap_s):
     ar_relative = hand - cargo
     ar_relative[~same_frame] = np.nan
 
-    motive_hand = _interpolate_motive(rows, 1, hand_time, max_gap_s)
-    motive_cargo = _interpolate_motive(rows, 2, hand_time, max_gap_s)
+    motive_hand = _interpolate_motive(rows, rigid_body_ids[0], hand_time, max_gap_s)
+    motive_cargo = _interpolate_motive(rows, rigid_body_ids[1], hand_time, max_gap_s)
     motive_relative = motive_hand - motive_cargo
     motive_relative[~same_frame] = np.nan
 
@@ -207,10 +207,10 @@ def _interpolate_vectors(source_times, source_values, query_times, max_gap_s):
     return output
 
 
-def _plot_two_csv_delta(csv1, csv2, max_gap_s, no_show):
+def _plot_two_csv_delta(csv1, csv2, max_gap_s, no_show, rigid_body_ids=(2, 3)):
     """Plot CSV2-CSV1 changes before camera/marker position offsets."""
-    time1, ar1, motive1 = _load_no_offset_relative_tracks(csv1, max_gap_s)
-    time2, ar2, motive2 = _load_no_offset_relative_tracks(csv2, max_gap_s)
+    time1, ar1, motive1 = _load_no_offset_relative_tracks(csv1, max_gap_s, rigid_body_ids)
+    time2, ar2, motive2 = _load_no_offset_relative_tracks(csv2, max_gap_s, rigid_body_ids)
     valid_time1 = np.isfinite(time1)
     valid_time2 = np.isfinite(time2)
     start = max(float(np.min(time1[valid_time1])), float(np.min(time2[valid_time2])))
@@ -324,7 +324,9 @@ def main():
         help=f"Motive補間を許可する最大サンプル間隔（秒、既定{MAX_MOTIVE_GAP_S}）",
     )
     parser.add_argument("--no-show", action="store_true", help="画面表示せずPNGのみ保存")
+    parser.add_argument("--legacy-rb-layout", action="store_true", help="Use RB1/RB2 for hand/cargo in old CSVs")
     args = parser.parse_args()
+    rigid_body_ids = (1, 2) if args.legacy_rb_layout else (2, 3)
     if args.max_motive_gap <= 0:
         parser.error("--max-motive-gapは正の秒数を指定してください")
 
@@ -332,7 +334,7 @@ def main():
         for csv1, csv2 in zip(args.csv_files, args.csv_files[1:]):
             print(f"比較: {csv1} vs {csv2}")
             _plot_two_csv_delta(
-                csv1, csv2, args.max_motive_gap, args.no_show
+                csv1, csv2, args.max_motive_gap, args.no_show, rigid_body_ids
             )
         return
 
@@ -385,8 +387,8 @@ def main():
 
     ar_corrected = ar_relative()
     ar_pre_offset = ar_relative(pre_offset=True)
-    motive_hand = _interpolate_motive(rows, 1, ar_times, args.max_motive_gap)
-    motive_cargo = _interpolate_motive(rows, 2, ar_times, args.max_motive_gap)
+    motive_hand = _interpolate_motive(rows, rigid_body_ids[0], ar_times, args.max_motive_gap)
+    motive_cargo = _interpolate_motive(rows, rigid_body_ids[1], ar_times, args.max_motive_gap)
     motive_relative = motive_hand - motive_cargo
 
     corrected_label = "AR 補正後" if has_japanese_font else "AR Corrected"

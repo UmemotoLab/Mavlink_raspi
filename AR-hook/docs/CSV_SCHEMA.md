@@ -1,5 +1,7 @@
 # AR-hook CSV スキーマ（統合後）
 
+現行構成では RB1 がカメラ搭載機体、RB2 が手先、RB3 が荷物です。剛体列は ID 順です。旧構成の CSV をグラフ化する場合は --legacy-rb-layout を指定してください。2 CSV 比較では両方とも同じ割り当ての CSV を使用します。
+
 対象: `AR-hook/AR-hook1.py` の `save_csv()` が出力する `~/LOGS_Pixhawk6c/<日時>_1.csv`。
 各タスクが追加した列（MAVLink ATTITUDE の鮮度、目標のクランプ・レート制限、自動移動、`main` 統合の姿勢メタデータ・NoOffset 位置）を含めた
 **統合後の 181 列**を、既存の解析・校正スクリプトがそのまま読める形で文書化したものです。
@@ -301,11 +303,11 @@
 
 | スクリプト | 必須列（これが無いと例外／`parser.error`） |
 |---|---|
-| `calibrate_camera_optical_offset.py --source motive` | `Camera_Orientation_Source`, `Motive_RB3_Pose_Received`, `Motive_RB3_Pose_Time_s`, `Motive_RB3_Pose_QX`〜`QW`, `Motive_RB1/RB2_Pose_{Received,Time_s}`, `Motive_RB1/RB2_{X,Y,Z}_NED_m`, `Motive_RB1/RB2_Pose_QX`〜`QW`, `AR_Hand/Cargo_Pose_Received`, `AR_Hand/Cargo_Camera_Pose_Time_s`, `AR_*_PreOffset_{X,Y,Z}_NED_m`, `AR_*_PreOffset_QX`〜`QW_NED` |
-| `calibrate_camera_optical_offset.py --source ardupilot` | 上記から `Motive_RB3_*` を除いたもの＋`Pixhawk_Roll_rad`, `Pixhawk_Pitch_rad`, `Pixhawk_Yaw_rad` |
-| `calibrate_marker_pose_offsets.py`（`collect_calibration_samples`） | `AR_Hand/Cargo_Pose_Time_s`, `AR_*_Camera_Pose_Time_s`, `AR_*_Pose_Received`, `AR_*_PreOffset_{X,Y,Z}_NED_m`, `AR_*_PreOffset_QX`〜`QW_NED`, `Motive_RB1/RB2_Pose_{Time_s,Received}`, `Motive_RB1/RB2_{X,Y,Z}_NED_m`, `Motive_RB1/RB2_Pose_QX`〜`QW` |
-| `plot_hand_cargo_relative.py` | `AR_Hand_Camera_Pose_Time_s`, `AR_Cargo_Camera_Pose_Time_s`, `AR_{Hand,Cargo}_{X,Y,Z}_NED_m`, `AR_{Hand,Cargo}_PreOffset_{X,Y,Z}_NED_m`（`Motive_RB1/RB2_*` は無いと NaN になるが例外にはならない） |
-| `plot_pose_offset_comparison.py` | `Time_s`, `AR_{Hand,Cargo}_Pose_Received`, `AR_*_{X,Y,Z}_NED_m`, `AR_*_QX`〜`QW_NED`, `AR_*_PreOffset_{X,Y,Z}_NED_m`, `AR_*_PreOffset_QX`〜`QW_NED`, `AR_Hand→RB1` / `AR_Cargo→RB2` の `Motive_RB*_Pose_{Time_s,Received}`, `Motive_RB*_{X,Y,Z}_NED_m`, `Motive_RB*_Pose_QX`〜`QW`（`AR_*_Pose_Time_s`, `AR_*_Camera_Pose_Time_s` は任意＝無ければ `Time_s` で代替） |
+| `calibrate_camera_optical_offset.py --source motive` | `Camera_Orientation_Source`, `Motive_RB1_Pose_Received`, `Motive_RB1_Pose_Time_s`, `Motive_RB1_Pose_QX`〜`QW`, `Motive_RB2/RB3_Pose_{Received,Time_s}`, `Motive_RB2/RB3_{X,Y,Z}_NED_m`, `Motive_RB2/RB3_Pose_QX`〜`QW`, `AR_Hand/Cargo_Pose_Received`, `AR_Hand/Cargo_Camera_Pose_Time_s`, `AR_*_PreOffset_{X,Y,Z}_NED_m`, `AR_*_PreOffset_QX`〜`QW_NED` |
+| `calibrate_camera_optical_offset.py --source ardupilot` | 上記から `Motive_RB1_*` を除いたもの＋`Pixhawk_Roll_rad`, `Pixhawk_Pitch_rad`, `Pixhawk_Yaw_rad` |
+| `calibrate_marker_pose_offsets.py`（`collect_calibration_samples`） | `AR_Hand/Cargo_Pose_Time_s`, `AR_*_Camera_Pose_Time_s`, `AR_*_Pose_Received`, `AR_*_PreOffset_{X,Y,Z}_NED_m`, `AR_*_PreOffset_QX`〜`QW_NED`, `Motive_RB2/RB3_Pose_{Time_s,Received}`, `Motive_RB2/RB3_{X,Y,Z}_NED_m`, `Motive_RB2/RB3_Pose_QX`〜`QW` |
+| `plot_hand_cargo_relative.py` | `AR_Hand_Camera_Pose_Time_s`, `AR_Cargo_Camera_Pose_Time_s`, `AR_{Hand,Cargo}_{X,Y,Z}_NED_m`, `AR_{Hand,Cargo}_PreOffset_{X,Y,Z}_NED_m`（`Motive_RB2/RB3_*` は無いと NaN になるが例外にはならない） |
+| `plot_pose_offset_comparison.py` | `Time_s`, `AR_{Hand,Cargo}_Pose_Received`, `AR_*_{X,Y,Z}_NED_m`, `AR_*_QX`〜`QW_NED`, `AR_*_PreOffset_{X,Y,Z}_NED_m`, `AR_*_PreOffset_QX`〜`QW_NED`, `AR_Hand→RB2` / `AR_Cargo→RB3` の `Motive_RB*_Pose_{Time_s,Received}`, `Motive_RB*_{X,Y,Z}_NED_m`, `Motive_RB*_Pose_QX`〜`QW`（`AR_*_Pose_Time_s`, `AR_*_Camera_Pose_Time_s` は任意＝無ければ `Time_s` で代替） |
 | `marker_pose_calibration.py` | CSV を読まない（姿勢・座標変換の共通ライブラリ） |
 
 追加列（`Attitude_Age_ms` 以降の 17 列）を参照する既存スクリプトはありません。
@@ -329,7 +331,7 @@ python3 tests/make_dummy_csv.py --orientation-source ardupilot \
 生成内容（実ログに近づけた点）:
 
 - 181 列すべて（追加列 25 列を含む）。フラグは `0`/`1`、欠損は `nan`。
-- Motive RB1（手先）/RB2（荷物）/RB3（カメラ）の位置・姿勢を**別々の周期**で動かし、
+- Motive RB1（カメラ搭載機体）/RB2（手先）/RB3（荷物）の位置・姿勢を**別々の周期**で動かし、
   光学中心オフセットの誤差（OpenCV 座標で約 2.6 cm）を注入。
   → `calibrate_camera_optical_offset.py` が `[0.012, -0.009, 0.021]` を復元します。
 - 検出ロスト 12.0〜13.4 s（保持 1.0 s → 減衰復帰）、計測異常 17.0〜17.2 s（NaN）、

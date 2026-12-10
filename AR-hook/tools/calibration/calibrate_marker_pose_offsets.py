@@ -22,8 +22,8 @@ from marker_pose_calibration import (  # noqa: E402
 
 
 CALIBRATION_TARGETS = {
-    "hand": (1, "AR_Hand"),
-    "cargo": (2, "AR_Cargo"),
+    "hand": (2, "AR_Hand"),
+    "cargo": (3, "AR_Cargo"),
 }
 MIN_SAMPLES = 20
 

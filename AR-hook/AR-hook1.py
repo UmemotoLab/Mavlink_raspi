@@ -330,7 +330,10 @@ MARKER_SIZE = 0.04  # マーカーの一辺の長さ（メートル、4cm）
 ID_CENTER_MARKER = 1  # 正方形の中心に配置されるマーカーID（ID 1）
 SQUARE_MARKER_IDS = [2, 3, 4, 5]  # 正方形4頂点のマーカーID（ID2〜ID5）
 # ───── カメラ Motive rigid body 設定 ─────
-CAMERA_RIGID_BODY_ID = 3  # カメラに取り付けたMotiveセンサのID（Motive側で設定したIDと一致させること）
+DRONE_RIGID_BODY_ID = 1
+HAND_RIGID_BODY_ID = 2
+CARGO_RIGID_BODY_ID = 3
+CAMERA_RIGID_BODY_ID = DRONE_RIGID_BODY_ID
 # カメラ取り付け方向の設定
 # 'front' : 前向きカメラ（テスト用）  OpenCV Z(前)=body X, X(右)=body Y, Y(下)=body Z
 # 'down'  : 下向きカメラ（実機用）   OpenCV Z(下)=body Z, X(右)=body Y, Y(画像下=機体後方)=-body X
@@ -669,7 +672,7 @@ motive_pitch_rad = 0.0
 motive_yaw_rad = 0.0
 motive_attitude_received = False
 motive_drone_pos_received = False
-MOTIVE_RIGID_BODY_IDS = (1, 2, CAMERA_RIGID_BODY_ID)
+MOTIVE_RIGID_BODY_IDS = (DRONE_RIGID_BODY_ID, HAND_RIGID_BODY_ID, CARGO_RIGID_BODY_ID)
 MOTIVE_POSE_HISTORY_SECONDS = 10.0
 MOTIVE_POSE_INTERPOLATION_MAX_GAP_S = 0.1
 MOTIVE_POSE_MATCH_WAIT_S = 0.05
@@ -1058,7 +1061,7 @@ def publish_gps_input_pose(rigid_body_id, position_ned, unix_time_s,
     if supplier is None:
         return False
     try:
-        is_drone = int(rigid_body_id) == 1
+        is_drone = int(rigid_body_id) == DRONE_RIGID_BODY_ID
     except (TypeError, ValueError):
         return False
     if not is_drone:
@@ -1099,71 +1102,42 @@ def motive_udp_listener():
             data, addr = sock.recvfrom(1024)
             if len(data) == GPS_PACKET.size:
                 rigid_body_id, lat_e7, lon_e7, alt_mm, yaw_cdeg, packet_ts = GPS_PACKET.unpack(data)
-                if rigid_body_id not in (1, 2):
-                    print(
-                        f"[Motive UDP] 未対応のGPS剛体IDを受信しました: "
-                        f"{rigid_body_id}"
-                    )
+                if rigid_body_id != DRONE_RIGID_BODY_ID:
                     continue
                 position = motive_position_to_ned(lat_e7, lon_e7, alt_mm)
                 with io_lock:
-                    if rigid_body_id == 1:
-                        motive_drone_x, motive_drone_y, motive_drone_z = position
-                        motive_drone_pos_received = True
-                    else:
-                        motive_cargo_x, motive_cargo_y, motive_cargo_z = position
-                        motive_cargo_pos_received = True
-                if rigid_body_id == 1:
-                    publish_gps_input_pose(
-                        1,
-                        position,
-                        packet_ts,
-                        yaw_rad=math.radians(yaw_cdeg / 100.0),
-                    )
+                    motive_drone_x, motive_drone_y, motive_drone_z = position
+                    motive_drone_pos_received = True
+                publish_gps_input_pose(
+                    rigid_body_id, position, packet_ts,
+                    yaw_rad=math.radians(yaw_cdeg / 100.0),
+                )
                 continue
 
-            if len(data) >= LEGACY_PACKET.size:
+            if len(data) == LEGACY_PACKET.size:
                 rigid_body_id, lat_e7, lon_e7, alt_mm, yaw_cdeg, qx, qy, qz, qw, packet_ts = (
-                    LEGACY_PACKET.unpack_from(data)
+                    LEGACY_PACKET.unpack(data)
                 )
+                if rigid_body_id not in MOTIVE_RIGID_BODY_IDS:
+                    continue
                 position = motive_position_to_ned(lat_e7, lon_e7, alt_mm)
-                if rigid_body_id == 1:
-                    _store_motive_rigid_body_attitude(rigid_body_id, qx, qy, qz, qw)
+                _store_motive_rigid_body_attitude(rigid_body_id, qx, qy, qz, qw)
+                if rigid_body_id == DRONE_RIGID_BODY_ID:
                     with io_lock:
                         motive_drone_x, motive_drone_y, motive_drone_z = position
                         motive_drone_pos_received = True
                     publish_gps_input_pose(
-                        1, position, packet_ts, yaw_rad=math.radians(yaw_cdeg / 100.0),
+                        rigid_body_id, position, packet_ts,
+                        yaw_rad=math.radians(yaw_cdeg / 100.0),
                     )
-                elif rigid_body_id == 2:
+                if rigid_body_id == CAMERA_RIGID_BODY_ID:
+                    _apply_motive_camera_pose(position, qx, qy, qz, qw, packet_ts)
+                if rigid_body_id == CARGO_RIGID_BODY_ID:
                     with io_lock:
                         motive_cargo_x, motive_cargo_y, motive_cargo_z = position
                         motive_cargo_qx, motive_cargo_qy, motive_cargo_qz, motive_cargo_qw = qx, qy, qz, qw
                         motive_cargo_received = True
                         motive_cargo_pos_received = True
-                elif rigid_body_id == CAMERA_RIGID_BODY_ID:
-                    _apply_motive_camera_pose(position, qx, qy, qz, qw, packet_ts)
-
-                # ドローンと荷物の両方の座標が揃っていれば、荷物ローカル座標系における相対位置（真値）を計算
-                with io_lock:
-                    if motive_drone_pos_received and motive_cargo_received:
-                        # 荷物から見たドローンへの相対位置（ローカルNED座標系での差分）
-                        dp_world = np.array([motive_drone_x - motive_cargo_x,
-                                             motive_drone_y - motive_cargo_y,
-                                             motive_drone_z - motive_cargo_z])
-                        cargo_quaternion_ned = _motive_quaternion_to_ned_xyzw(
-                            motive_cargo_qx,
-                            motive_cargo_qy,
-                            motive_cargo_qz,
-                            motive_cargo_qw,
-                        )
-                        R_ned_from_cargo = quaternion_to_rotation_matrix(
-                            *cargo_quaternion_ned
-                        )
-                        dp_cargo = R_ned_from_cargo.T @ dp_world
-                        motive_rel_x = float(dp_cargo[0])
-                        motive_rel_y = float(dp_cargo[1])
-                        motive_rel_z = float(dp_cargo[2])
         except socket.timeout:
             continue
         except Exception as e:
@@ -1179,6 +1153,7 @@ def motive_rigid_body_pose_udp_listener():
     global motive_cargo_x, motive_cargo_y, motive_cargo_z
     global motive_cargo_qx, motive_cargo_qy, motive_cargo_qz, motive_cargo_qw
     global motive_cargo_received, motive_cargo_pos_received
+    global motive_rel_x, motive_rel_y, motive_rel_z
     for packet in receive_pose_packets(MOTIVE_POSE_PORT, MOTIVE_RIGID_BODY_IDS, lambda: running):
         try:
             rigid_body_id, coordinates, (qx, qy, qz, qw), timestamp, normalized_quaternion = packet
@@ -1203,18 +1178,18 @@ def motive_rigid_body_pose_udp_listener():
                 )
                 motive_rigid_body_pose_times_s[rigid_body_id] = timestamp
                 motive_rigid_body_pose_received[rigid_body_id] = True
-            if rigid_body_id == 1:
+            if rigid_body_id == DRONE_RIGID_BODY_ID:
                 with io_lock:
                     motive_drone_x, motive_drone_y, motive_drone_z = position_ned
                     motive_drone_pos_received = True
                     # GPS_INPUT の yaw は ID1 の NED 姿勢から作る（0=北）。
-                    gps_input_yaw_rad = motive_rigid_body_attitudes_ned[1][2]
+                    gps_input_yaw_rad = motive_rigid_body_attitudes_ned[DRONE_RIGID_BODY_ID][2]
                 # io_lock を離れてから供給部へ渡す（送信ロックをロック内で取らない）。
                 # 供給部が無効なら False を返すだけで、従来動作は変わらない。
                 publish_gps_input_pose(
-                    1, position_ned, timestamp, yaw_rad=gps_input_yaw_rad
+                    rigid_body_id, position_ned, timestamp, yaw_rad=gps_input_yaw_rad
                 )
-            elif rigid_body_id == 2:
+            if rigid_body_id == CARGO_RIGID_BODY_ID:
                 with io_lock:
                     motive_cargo_x, motive_cargo_y, motive_cargo_z = position_ned
                     motive_cargo_qx = qx
@@ -1223,10 +1198,23 @@ def motive_rigid_body_pose_udp_listener():
                     motive_cargo_qw = qw
                     motive_cargo_received = True
                     motive_cargo_pos_received = True
-            else:
+            if rigid_body_id == CAMERA_RIGID_BODY_ID:
                 _apply_motive_camera_pose(
                     position_ned, qx, qy, qz, qw, timestamp
                 )
+            if rigid_body_id in (HAND_RIGID_BODY_ID, CARGO_RIGID_BODY_ID):
+                with io_lock:
+                    if (motive_rigid_body_pose_received[HAND_RIGID_BODY_ID]
+                            and motive_rigid_body_pose_received[CARGO_RIGID_BODY_ID]):
+                        hand = np.asarray(motive_rigid_body_positions_ned[HAND_RIGID_BODY_ID])
+                        cargo = np.asarray(motive_rigid_body_positions_ned[CARGO_RIGID_BODY_ID])
+                        cargo_q = motive_rigid_body_pose_quaternions[CARGO_RIGID_BODY_ID]
+                        cargo_rotation = quaternion_to_rotation_matrix(
+                            *_motive_quaternion_to_ned_xyzw(*cargo_q)
+                        )
+                        motive_rel_x, motive_rel_y, motive_rel_z = map(
+                            float, cargo_rotation.T @ (hand - cargo)
+                        )
         except (struct.error, ValueError, OverflowError) as exc:
             print(f"[Motive Pose UDP] Invalid packet: {exc}")
 
@@ -2924,8 +2912,8 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                             c_world = np.array([motive_cargo_x, motive_cargo_y, motive_cargo_z], dtype=np.float32)
                             c_cam = R_inv.dot(c_world - t_cam)
                             m_cargo_cam_val = [float(c_cam[0]), float(c_cam[1]), float(c_cam[2])]
-                        if motive_drone_pos_received:
-                            d_world = np.array([motive_drone_x, motive_drone_y, motive_drone_z], dtype=np.float32)
+                        if motive_rigid_body_pose_received[HAND_RIGID_BODY_ID]:
+                            d_world = np.asarray(motive_rigid_body_positions_ned[HAND_RIGID_BODY_ID], dtype=np.float32)
                             d_cam = R_inv.dot(d_world - t_cam)
                             m_hand_cam_val = [float(d_cam[0]), float(d_cam[1]), float(d_cam[2])]
 
@@ -3283,11 +3271,11 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                     )
                     motive_cargo_available = (
                         motive_cargo_available
-                        or motive_rigid_body_attitude_received[2]
+                        or motive_rigid_body_attitude_received[CARGO_RIGID_BODY_ID]
                     )
                     motive_drone_available = (
                         motive_drone_available
-                        or motive_rigid_body_attitude_received[1]
+                        or motive_rigid_body_attitude_received[DRONE_RIGID_BODY_ID]
                     )
                 motive_attitude_text = " | ".join(
                     f"RB{rigid_body_id} NED-RPY[deg]="
@@ -3353,8 +3341,8 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                     f"target-NED=[{ar_target_position_text}] | "
                     f"Pixhawk {pixhawk_attitude_text} | "
                     f"Motive {motive_attitude_text} | "
-                    f"Position NED[m] drone="
-                    f"{motive_drone if motive_drone_available else 'N/A'} cargo="
+                    f"Position NED[m] drone(RB1)="
+                    f"{motive_drone if motive_drone_available else 'N/A'} cargo(RB3)="
                     f"{motive_cargo if motive_cargo_available else 'N/A'} "
                     f"camera={'received' if motive_camera_available else 'N/A'}"
                 )
