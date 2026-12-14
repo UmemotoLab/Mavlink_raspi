@@ -182,17 +182,21 @@ def apply_config(args: argparse.Namespace, cfg: dict) -> argparse.Namespace:
     )
     # LAN(有線) と Wi-Fi は別系統。基地局は LAN 側の NIC に固定できるようにする
     # （未指定なら OS のルーティングに任せる）。
+    # allow_wifi_iface=true の場合は、Wi-Fi(例: wlan0) を基地局側 IF として
+    # 明示的に許可する（Wi-Fi 運用の現場向け opt-in。既定は安全側で拒否）。
     args.rtcm_iface = args.rtcm_iface or cfg.get("tcp_iface") or None
+    allow_wifi = bool(cfg.get("allow_wifi_iface", False))
     if args.rtcm_iface:
         iface = resolve_local_iface_address(args.rtcm_iface)
         if iface is None:
             raise SystemExit(
                 f"REFUSE: --rtcm-iface {args.rtcm_iface} のアドレスが見つかりません"
-                "（ip -4 addr で eth0 の IP を確認してください）。")
-        if is_wireless_interface(str(args.rtcm_iface)):
+                "（ip -4 addr で対象インターフェースの IP を確認してください）。")
+        if is_wireless_interface(str(args.rtcm_iface)) and not allow_wifi:
             raise SystemExit(
                 f"REFUSE: {args.rtcm_iface} は Wi-Fi（別系統）です。"
-                "基地局は有線 LAN 側のインターフェースを指定してください。")
+                "有線 LAN 側を指定するか、Wi-Fi 運用なら "
+                "rover_config.json に allow_wifi_iface=true を設定してください。")
         args.rtcm_local_addr = iface
     else:
         args.rtcm_local_addr = None
