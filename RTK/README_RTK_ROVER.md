@@ -40,7 +40,7 @@ Raspberry Pi    192.168.137.169     (/dev/ttyAMA0 -> Pixhawk)
 | `run_rover_bridge.sh` | `~/Mavlink_venv` を使って bridge を起動するラッパー |
 | `test_rtk_rover.py` | ハードウェア不要の検証（合成 RTCM / ローカル TCP / 断片化 / 契約） |
 | `requirements_rtk_rover.txt` | rover 側の依存（`pyserial`, `pymavlink`） |
-| `setup_RTK_V2.py` | ArduPilot 側の RTK プロファイル（既存・変更なし） |
+| `setup_RTK_V4.py` | ArduPilot 側の RTK プロファイル（現行）。GUI 用ストリーム（MAV2_ 系）追加 |
 
 `observe_static_windows.py` / `register_fixed_windows.py` /
 `broadcast_rtcm_windows.py` は **Windows 基地局の責務**のため、このディレクトリには
@@ -111,7 +111,7 @@ cd /home/taki/Mavlink_raspi/RTK
 | 項目 | 結果 |
 |---|---|
 | 基地局 TCP 2101 | 20 秒で 706 フレーム、7 タイプすべて受信、MSM7 なし |
-| Pixhawk プロファイル | `setup_RTK_V2.py --write` で 157/157 成功 |
+| Pixhawk プロファイル | `setup_RTK_V4.py --write` で 164/164 成功（V2 系 157 項目 + GUI ストリーム 7 項目） |
 | GPS 認識 | 32 機、3D Fix、EKF3 が GPS 使用 |
 | RTK 遷移 | DGPS(4) → **RTK_FIXED(6)** まで 2.73 秒 |
 | 安定性 | 46 秒間で 33 サンプル中 32 サンプル（97%）が RTK_FIXED |
@@ -122,9 +122,38 @@ cd /home/taki/Mavlink_raspi/RTK
 - `GPS1_TYPE=9` / CAN の変更は Pixhawk の再起動後に反映されます。プロファイル
   適用後は一度 Pixhawk を再起動してください。
 - 実機の `GPS1_CAN_NODEID` は **124** で認識されました。プロファイルの期待値は
-  125 のため、次回 `setup_RTK_V2.py --check` では 1 項目だけ不一致になります。
+  125 のため、次回 `setup_RTK_V4.py --check` では 1 項目だけ不一致になります。
   RTK Fix には影響しません。必要に応じて F9P 側を 125 に設定するか、プロファイルを
   実機の 124 に合わせてください。
+
+### setup_RTK_V4.py（現行）— GUI テレメトリ欠落の修正
+
+Windows GUI でバッテリー電圧・残量（`--.-V` / 残量 `--`）と高度・ローカル位置
+（`--`）が空になるのは、**Pixhawk が TELEM1(SERIAL1) に `SYS_STATUS` /
+`GLOBAL_POSITION_INT` / `LOCAL_POSITION_NED` を送っていない**ため。
+`RTK/mavlink_udp_monitor.py` で Pi→GCS UDP を観測すると、`HEARTBEAT` と
+`GPS_RAW_INT` しか届いていないことが確認できる。
+
+V4 は V2.5 を基に、この UART の MAVLink ストリームレートを設定する。このファームは
+旧方式の `SR1_*` を公開しておらず、代わりに **`MAV2_*`** を使う。実測で
+「**`MAV2_*` が SERIAL1(TELEM1) に対応し、`MAV1_*` ではない**」ことを確認済み
+（`MAV2_*` を書くと SERIAL1 の生ストリームに当該メッセージが即出現）。
+
+| パラメータ | 値 [Hz] | 主なメッセージ |
+|---|---|---|
+| `MAV2_EXT_STAT` | 4 | `SYS_STATUS`（バッテリー電圧・残量）/ `STATUSTEXT` |
+| `MAV2_POSITION` | 5 | `GLOBAL_POSITION_INT`（高度）/ `LOCAL_POSITION_NED`（N/E/D） |
+| `MAV2_EXTRA1` | 4 | `ATTITUDE` |
+| `MAV2_EXTRA2` | 4 | `VFR_HUD` |
+| `MAV2_EXTRA3` | 4 | `BATTERY_STATUS` / `EKF_STATUS_REPORT` 等 |
+| `MAV2_RC_CHAN` | 1 | `RC_CHANNELS` |
+
+適用後に bridge を起動し、`mavlink_udp_monitor.py` で `SYS_STATUS` /
+`GLOBAL_POSITION_INT` / `LOCAL_POSITION_NED` が `OK`（約1〜5 Hz）になれば GUI に
+表示されます。これらのストリーム値は FC に保存されるため再起動後も保持されます。
+
+> 旧 `setup_RTK_V2.py` / `setup_RTK_V2.5.py` / `setup_RTK_V3.py` は
+> `RTK/archive/` へ移動済み（参照用）。現行は `setup_RTK_V4.py` のみ。
 
 ### 3. rover 起動
 
@@ -233,6 +262,24 @@ PTY を Pixhawk、ローカル TCP サーバを基地局に見立てた統合テ
 | fix が 6 にならない | 基地局の RTCM タイプ、rover F9P の UART2 RTCM3 入力、`GPS_INJECT_TO`、アンテナ視界 |
 | RTS/CTS 未配線 | `--no-rtscts` を付ける（この環境では `rtscts: false` で検証済み） |
 | USB ベンチで確認 | `--serial /dev/ttyACM0 --baud 115200`（Pixhawk USB） |
+| GUI でバッテリー/高度/位置が `--`（SYS_STATUS / GLOBAL_POSITION_INT が無い） | `sudo python3 RTK/mavlink_udp_monitor.py --duration 10` で Pi→GCS の UDP を観測。当該メッセージが「未受信」なら Pixhawk が UART へ送っていない（`SR1_` ストリーム設定を確認） |
+
+## Pi→GCS の MAVLink 内容を確認する
+
+`mavlink_bridge.py` は Pixhawk の UART から読んだ生バイトをそのまま UDP へ
+転送します（種別フィルタは無し）。したがって GUI に届かないメッセージは、
+Pi が Pixhawk から受け取れていないことを意味します。これを切り分けるには
+`mavlink_udp_monitor.py` で UDP フローを横から復号・集計します（受動モードは
+`AF_PACKET` のため要 root、ブリッジ/GUI には影響しません）。
+
+```bash
+sudo python3 RTK/mavlink_udp_monitor.py --iface wlan0 --duration 10
+```
+
+- `OK` 表示のメッセージ = Pi→GCS に流れている
+- `--(未受信)` 表示 = Pixhawk がこの UART へ送っていない → Pixhawk 側の
+  `SR1_EXTRA1`（ATTITUDE）/`SR1_POSITION`（GLOBAL_POSITION_INT）/
+  `SR1_EXTRA3` 等を確認
 
 ## 関連
 

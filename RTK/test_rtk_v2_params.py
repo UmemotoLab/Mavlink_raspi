@@ -49,8 +49,8 @@ import tempfile
 import time
 
 REPO = os.path.dirname(os.path.abspath(__file__))
-RTK_V2 = os.path.join(REPO, "setup_RTK_V2.py")
-RTK_V3 = os.path.join(REPO, "setup_RTK_V3.py")
+RTK_V2 = os.path.join(REPO, "archive", "setup_RTK_V2.py")
+RTK_V3 = os.path.join(REPO, "archive", "setup_RTK_V3.py")
 # モジュール変数。両バージョンを同一テストで回すため with_rtk() で差し替える。
 RTKV2 = RTK_V2
 OBS5 = os.path.join(REPO, "..", "EKF", "setup_EKF_Observer5.py")

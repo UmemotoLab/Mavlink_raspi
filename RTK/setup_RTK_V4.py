@@ -1,13 +1,37 @@
-"""setup_RTK_V2: ekf-V2対応の全ArduPilot設定ツール（RTK運用 / 屋外）。
+"""setup_RTK_V4: setup_RTK_V2.5 を基に TELEM1(MAVLink) のストリームレートを追加した
+Direct Phase 対応の全ArduPilot設定ツール（RTK運用 / 屋外）。
 
-完全プロファイル: EKF/setup_EKF_Observer5.py とキー集合一致の157項目。
-値差分はGPS/CAN/コンパス方位の9項目 + PSCゲイン2項目（PSC_NE_POS_P、PSC_D_VEL_D）の
-計11項目のみで、それ以外のキーは値・型が同一である。
-交互実行時はObserver5と本スクリプトを入れ替えるだけで切替えできる
+V4 の差分（V2.5 からの追加）:
+  GUI（Windows GCS）に SYS_STATUS / GLOBAL_POSITION_INT / LOCAL_POSITION_NED /
+  ATTITUDE 等が届かず、バッテリー電圧・残量・高度・ローカル位置が "--" に
+  なる問題への対策。原因は Pixhawk が TELEM1(SERIAL1) にこれらを送って
+  いないことで、SR1_ ストリームレートを設定して送信させる。
+  RTK/mavlink_udp_monitor.py の観測で Pi→GCS の UDP に HEARTBEAT /
+  GPS_RAW_INT しか流れていないことを確認済み（SYS_STATUS / GLOBAL_POSITION_INT
+  は未受信）。ArduPilot の既定ストリームは細いため、必要なストリームレートを
+  明示する。
+  ※ このファームは SR1_*（旧方式）を公開しておらず、代わりに MAV2_* 系
+    （MAVn_EXT_STAT / MAVn_POSITION など、MAVLink インスタンス単位）を使う。
+    実機で確定した対応関係（実測）:
+      - MAV1_* を書き換えても SERIAL1 の出力は変化しない（SERIAL1 ではない）。
+      - MAV2_* を書き換えると SERIAL1(TELEM1) の生ストリームに SYS_STATUS /
+        GLOBAL_POSITION_INT / LOCAL_POSITION_NED / ATTITUDE が即座に現れた。
+        → SERIAL1(TELEM1, SERIAL1_PROTOCOL=2) に対応するのは MAV2。
+    設定する MAV2_ は:
+    MAV2_EXT_STAT = 4  (SYS_STATUS / STATUSTEXT。バッテリー電圧・残量の源)
+    MAV2_POSITION = 5  (GLOBAL_POSITION_INT / LOCAL_POSITION_NED。高度・位置)
+    MAV2_EXTRA1   = 4  (ATTITUDE。姿勢)
+    MAV2_EXTRA2   = 4  (VFR_HUD)
+    MAV2_EXTRA3   = 4  (BATTERY_STATUS / EKF_STATUS_REPORT 等)
+    MAV2_RC_CHAN  = 1  (RC_CHANNELS、最小限)
+  ※ MAV2_RAW_SENS(IMU)は帯域節約のため据え置き（既定で有効）。
+
+完全プロファイル: 158 + 追加 MAV2 項目。RTK V2 を基に、Direct Phase 用の
+OBS_PHASE_RLL / OBS_PHASE_PIT と、垂直制御・Observer の調整値を含む。
 （GPS1_TYPE 9、GPS2_TYPE 0、CAN1、GPS_INJECT_TO 127、SERIAL1_BAUD 1000000）。
 基準パラメータファイルは
 /home/taki/Downloads/Full-Params_ekf_V2.param、RTK接続の正典は
-RTK/setup_RTK_V1.py（DroneCAN構成）である。
+RTK/archive/setup_RTK_V1.py（DroneCAN構成）である。
 方位設定はV1の外付コンパス2構成を採用（EK3_SRC1_YAW 1、COMPASS_USE 0、
 COMPASS_USE2 1、COMPASS_LEARN 0）。
 意図的乖離1項目: GPS_SAVE_CFGは基準ファイル値2に対し安全側の0を採用（F9Pへ書かない）。
@@ -23,10 +47,10 @@ SERIAL1_BAUD 1000000を実機 --check で確認すること（未実施）。
   GPS_INJECT_TO=127 は注入受付マスク（FC側）の既定であり、送信動作ではない。
 - 旧 rtcm_injector.py は RTK/archive/ へ移動済み（参照用）。gcs/rtk_tools の
   実体を本スクリプトから直呼びすることはない。
-- V1 (RTK/setup_RTK_V1.py) は不変。DGNSSMODE等のF9P内部設定には触れない。
+- V1 (RTK/archive/setup_RTK_V1.py) は不変。DGNSSMODE等のF9P内部設定には触れない。
 
 動作: 引数なし（または --write）で書き込み、--check でのみ読み取り専用。
-書き込みは既定で「実機の値と違う項目だけ」に絞り、157項目の無条件書き込みを避ける
+書き込みは既定で「実機の値と違う項目だけ」に絞り、158項目の無条件書き込みを避ける
 （--write-all で全項目、--only / --skip で個別指定）。書き込み前に HEARTBEAT の
 base_mode で armed を確認し、armed なら中止する（--force 指定時のみ続行）。
 FCはPARAM_SET時に自動保存するため明示保存コマンドは送らない。PARAM_REQUEST_LIST の
@@ -61,7 +85,7 @@ import argparse
 # CLI: 引数なし（または --write）で書き込み、--check でのみ読み取り専用。
 # 書き込みは既定で差分のみ（実機と値が違う項目だけ）。FC自動保存、再投入保持は未検証。
 parser = argparse.ArgumentParser(
-    description="setup_RTK_V2 param setup (default: write differing params)")
+    description="setup_RTK_V4 param setup (default: write differing params)")
 parser.add_argument("--check", action="store_true",
                     help="read-only verify (no write)")
 parser.add_argument("--write", action="store_true",
@@ -164,7 +188,7 @@ params_to_set = {
     'EK3_PRIMARY': (-1, 'AP_Int8', '自動切り替え無効'),
 
     # === GPS/CAN設定（RTK運用: DroneCAN正典。F9P内部には一切書き込まない） ===
-    # 正典: RTK/setup_RTK_V1.py（DroneCAN構成）とrtk-pipeline正典docs/ops。
+    # 正典: RTK/archive/setup_RTK_V1.py（DroneCAN構成）とrtk-pipeline正典docs/ops。
     # F9Pモジュール内部の設定は別工程が担当する。本スクリプトはFC側のみを扱い、
     # GPS_AUTO_CONFIG=0 / GPS_SAVE_CFG=0 / GPS1_GNSS_MODE=0 とすることで、
     # 起動時の自動構成やCFG保存でF9PのRTCM出力/UART/ボーレート等が上書き
@@ -207,7 +231,7 @@ params_to_set = {
     'LOIT_ANG_MAX': (10.0, 'AP_Float', 'Loiter最大角度 [deg]'),
 
     # === パイロット制御速度 ===
-    'PILOT_SPD_UP': (2.5, 'AP_Float', 'パイロット上昇速度 [m/s]（旧PILOT_SPEED_UP 250cm/s相当）'),
+    'PILOT_SPD_UP': (2., 'AP_Float', 'パイロット上昇速度 [m/s]（200cm/s相当）'),
     'PILOT_SPD_DN': (1.5, 'AP_Float', 'パイロット下降速度 [m/s]（旧PILOT_SPEED_DN 150cm/s相当）'),
     'PILOT_ACC_Z': (2.5, 'AP_Float', 'パイロット垂直加速度 [m/s^2]（旧PILOT_ACCEL_Z 250cm/s^2相当）'),
 
@@ -216,7 +240,7 @@ params_to_set = {
     'PSC_D_POS_P': (1.0, 'AP_Float', '高度位置制御P（旧PSC_POSZ_P）'),
     'PSC_D_VEL_P': (4.0, 'AP_Float', '垂直速度制御P（旧PSC_VELZ_P）'),
     'PSC_D_VEL_I': (8.0, 'AP_Float', '垂直速度制御I（旧PSC_VELZ_I）'),
-    'PSC_D_VEL_D': (0.015, 'AP_Float', '垂直速度制御D（旧PSC_VELZ_D）'),
+    'PSC_D_VEL_D': (0.04, 'AP_Float', '垂直速度制御D（旧PSC_VELZ_D）'),
     'PSC_D_ACC_P': (0.03, 'AP_Float', '垂直加速度制御P（旧PSC_ACCZ_P 0.3から現ファームスケールに変更）'),
     'PSC_D_ACC_I': (0.1, 'AP_Float', '垂直加速度制御I（旧PSC_ACCZ_I 1.0から現ファームスケールに変更）'),
 
@@ -242,15 +266,16 @@ params_to_set = {
 
 
     # === AP_Observer コア制御パラメータ ===
-    'OBS_CORR_GAIN':    (0.0, 'AP_Float', '外力推定に基づく姿勢補正ゲイン（現ファーム値; Observer4の0.3は別途フライト調整で判断）'),
+    'OBS_CORR_GAIN':    (0.3, 'AP_Float', '外力推定に基づく姿勢補正ゲイン（現ファーム値; Observer4の0.3は別途フライト調整で判断）'),
     'OBS_MAX_CORR_ANG': (0.5, 'AP_Float', 'ロールおよびピッチの最大姿勢補正角 [rad]'),
-    'OBS_PRED_TIME':    (0.00, 'AP_Float', '力の予測先行時間 [秒]'),
+    'OBS_PHASE_RLL':    (0.0, 'AP_Float', 'ロール軸高調波力推定の位相進み [deg]（direct-phase用初期値）'),
+    'OBS_PHASE_PIT':    (0.0, 'AP_Float', 'ピッチ軸高調波力推定の位相進み [deg]（direct-phase用初期値）'),
 
     # === EKF プロセス/観測ノイズ ===
-    'OBS_EKF_Q_D':      (9.536743e-12, 'AP_Float', '外乱状態 d のプロセスノイズ分散（現ファームスケール; live値）'),
-    'OBS_EKF_Q_DD':     (2.384186e-11, 'AP_Float', '外乱速度状態 d_dot のプロセスノイズ分散（現ファームスケール; live値）'),
-    'OBS_EKF_Q_C':      (4.768372e-13, 'AP_Float', 'DCオフセット状態 c のプロセスノイズ分散（現ファームスケール; live値）'),
-    'OBS_W_FREEZE':     (0, 'AP_Int8', 'ωを初期値に固定 (0=無効, 1=有効)'),
+    'OBS_EKF_Q_D':      (9.5367432e-12, 'AP_Float', '外乱状態 d のプロセスノイズ分散（現ファームスケール; live値）'),
+    'OBS_EKF_Q_DD':     (2.3841858e-11, 'AP_Float', '外乱速度状態 d_dot のプロセスノイズ分散（現ファームスケール; live値）'),
+    'OBS_EKF_Q_C':      (4.7683716e-13, 'AP_Float', 'DCオフセット状態 c のプロセスノイズ分散（現ファームスケール; live値）'),
+    'OBS_W_FREEZE':     (1, 'AP_Int8', 'ωを初期値に固定 (0=無効, 1=有効)'),
     'OBS_EKF_Q_W':      (0.0005, 'AP_Float', '周波数状態 omega のプロセスノイズ分散'),
     'OBS_EKF_R_MEAS':   (46.0, 'AP_Float', 'ペイロード力の観測値に対する観測ノイズ分散'),
 
@@ -258,7 +283,7 @@ params_to_set = {
     # 'OBS_EKF_W_INIT':   (3.7699, 'AP_Float', '初期角周波数 [rad/s] (0.60 Hz)'), # 0.69m換算
     # 'OBS_EKF_W_INIT':   (5.0000, 'AP_Float', '初期角周波数 [rad/s] (0.60 Hz)'),
     # 'OBS_EKF_W_INIT':   (2.9523, 'AP_Float', '初期角周波数 [rad/s] (0.4699 Hz)'), # L=1.04m FFT平均
-    'OBS_EKF_W_INIT':   (3.7699, 'AP_Float', '初期角周波数 [rad/s] (0.60 Hz)'), # 0.69m換算（現ファーム値; Observer4の2.5569は別途調整で判断）
+    'OBS_EKF_W_INIT':   (3.3929, 'AP_Float', '初期角周波数 [rad/s] (0.54 Hz)'), # 0.85m換算（2π×0.54 = 3.3929）
     'OBS_EKF_W_MIN':    (2.1991, 'AP_Float', '最小角周波数 [rad/s] (0.35 Hz)'), # 2.00m換算
     'OBS_EKF_W_MAX':    (5.718, 'AP_Float', '最大角周波数 [rad/s] (0.91 Hz)'), # 0.30m換算（live値に丸め）
 
@@ -270,7 +295,6 @@ params_to_set = {
     'OBS_FADE_DLY':     (2.0, 'AP_Float', 'フェードアウト開始前にしきい値を下回る必要がある出力フェード遅延時間 [秒]'),
     'OBS_FADE_IN_T':    (0.1, 'AP_Float', '出力フェードイン時定数 [秒]'),
     'OBS_FADE_OUT_T':   (1.0, 'AP_Float', '出力フェードアウト時定数 [秒]'),
-
 
 
     # === IMUフィルタ ===
@@ -294,6 +318,28 @@ params_to_set = {
     'SERIAL1_BAUD': (1000000, 'AP_Int32', 'ボーレート [bps]（両プロファイル共通）'),
     'BRD_SER1_RTSCTS': (2, 'AP_Int8', 'ハードウェアフロー制御有効'),
     'SERIAL2_PROTOCOL': (23, 'AP_Int8', 'ELRSレシーバー'),
+
+    # === MAVLink ストリームレート（V4追加: SERIAL1/TELEM1 の MAV2_ ストリーム） ===
+    # GUI（Windows GCS）のバッテリー/高度/位置が "--" になる問題への対処。
+    # Pi→GCS の UDP を観測(RTK/mavlink_udp_monitor.py)すると HEARTBEAT と
+    # GPS_RAW_INT しか流れておらず、SYS_STATUS / GLOBAL_POSITION_INT /
+    # LOCAL_POSITION_NED / ATTITUDE が未受信だった。このファームは SR1_（旧方式）
+    # を公開せず MAV2_（MAVLinkインスタンス単位）を使う。実測で「MAV2_ が
+    # SERIAL1(TELEM1) に対応し、MAV1_ ではない」ことを確認（MAV2_ を書くと
+    # SERIAL1 の生ストリームに SYS_STATUS 等が即出現）。値は Hz（0で無効）。
+    #   MAV2_EXT_STAT : SYS_STATUS(1) / STATUSTEXT。バッテリー電圧・残量の源
+    #   MAV2_POSITION : GLOBAL_POSITION_INT(33) / LOCAL_POSITION_NED(32)。高度・位置
+    #   MAV2_EXTRA1   : ATTITUDE(30)。姿勢
+    #   MAV2_EXTRA2   : VFR_HUD(74)
+    #   MAV2_EXTRA3   : BATTERY_STATUS(147) / EKF_STATUS_REPORT(193) 等
+    #   MAV2_RC_CHAN  : RC_CHANNELS(65)。最小限
+    # MAV2_RAW_SENS(IMU)は既定で有効なため帯域節約のため上書きしない。
+    'MAV2_EXT_STAT': (4, 'AP_Int16', 'SYS_STATUS/STATUSTEXT 出力 [Hz]（GUIのバッテリー。V4追加）'),
+    'MAV2_POSITION': (5, 'AP_Int16', 'GLOBAL_POSITION_INT/LOCAL_POSITION_NED 出力 [Hz]（GUIの高度/位置。V4追加）'),
+    'MAV2_EXTRA1': (4, 'AP_Int16', 'ATTITUDE 出力 [Hz]（GUIの姿勢。V4追加）'),
+    'MAV2_EXTRA2': (4, 'AP_Int16', 'VFR_HUD 出力 [Hz]（V4追加）'),
+    'MAV2_EXTRA3': (4, 'AP_Int16', 'BATTERY_STATUS/EKF 出力 [Hz]（V4追加）'),
+    'MAV2_RC_CHAN': (1, 'AP_Int16', 'RC_CHANNELS 出力 [Hz]（V4追加）'),
 
     # === RC設定 ===
     'RC7_OPTION': (47, 'AP_Int16', 'Observer制御ON/OFF (USER_FUNC1, 3ポジションスイッチ)'),
@@ -570,8 +616,8 @@ if heartbeat is None:
         print("      FCの電源、TELEM1 の TX/RX（Pi GPIO14/15 とクロス接続）、GND を確認してください。")
     elif waiting:
         print(f"   ※ {waiting} バイト受信していますがハートビートではありません。baud 違いの可能性があります。")
-    print("   UART を明示: python3 setup_RTK_V2.py --uart --baud-uart 1000000")
-    print("   USB  を明示: python3 setup_RTK_V2.py --usb")
+    print("   UART を明示: python3 setup_RTK_V4.py --uart --baud-uart 1000000")
+    print("   USB  を明示: python3 setup_RTK_V4.py --usb")
     sys.exit(1)
 print(f"接続完了 (システム: {master.target_system}, コンポーネント: {master.target_component})")
 if not WRITE_MODE:
@@ -844,7 +890,7 @@ def select_write_targets(params, cache, only=None, skip=None, write_all=False,
     """書き込み対象を決める（既定は差分のみ）。
 
     戻り値: (targets, unchanged, pending, not_in_fc)
-    - 既定: cache の値と違う項目だけを対象にする（157項目の無条件書き込みを避ける）。
+    - 既定: cache の値と違う項目だけを対象にする（158項目の無条件書き込みを避ける）。
     - hardware_pending: 実機差分が既知の項目。既定では書き込み対象から外す。
     - write_all=True: 全項目を対象にする。only は絞り込み、skip は除外。
     """
@@ -914,7 +960,7 @@ if not WRITE_MODE:
     sys.exit(0)
 
 print("\n" + "="*60)
-print("WRITE モード: RTK V2プロファイルを書き込みます（--check で読み取り専用）")
+print("WRITE モード: RTK V4プロファイルを書き込みます（--check で読み取り専用）")
 print("="*60)
 
 # 安全ガード: armed なら書き込まない（--force 指定時のみ続行）
@@ -1037,4 +1083,3 @@ print("   ※ ArduPilotはPARAM_SET時に自動保存します。電源再投入
 
 print("\n完了")
 sys.exit(0)
-
