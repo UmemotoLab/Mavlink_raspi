@@ -154,7 +154,7 @@ params_to_set = {
     'WP_ACC_Z': (1.5, 'AP_Float', '垂直加速度 [m/s^2]（旧WPNAV_ACCEL_Z 150cm/s^2相当）'),
     'WP_SPD': (2.0, 'AP_Float', '水平速度 [m/s]（旧WPNAV_SPEED 200cm/s相当）'),
     'WP_ACC': (2.0, 'AP_Float', '水平加速度 [m/s^2]（旧WPNAV_ACCEL 200cm/s^2相当）'),
-    'WP_RADIUS_M': (0.0005, 'AP_Float', '到達半径 [m]（現ファーム値; 旧WPNAV_RADIUS 0.05からスケール変更）'),
+    'WP_RADIUS_M': (0.05, 'AP_Float', '到達半径 [m]（現ファーム値; 旧WPNAV_RADIUS 0.05からスケール変更）'),
     'WP_JERK': (15.0, 'AP_Float', '水平躍度 [m/s^3]（旧WPNAV_JERKと同値）'),
     # --- AR-hook 差分 2 項目（EKF 側は GUID_TIMEOUT=3.0 / GUID_OPTIONS=0） ---
     # GUID_TIMEOUT: 手動キー操作はキーを押した瞬間だけ setpoint を送るため、押していない
@@ -192,7 +192,7 @@ params_to_set = {
 
     # === 水平制御PID ===
     'PSC_NE_POS_P': (2.0, 'AP_Float', '水平位置制御P（Direct Phase調整値）'),
-    'PSC_NE_VEL_P': (5.0, 'AP_Float', '水平速度制御P（Direct Phase調整値）'),
+    'PSC_NE_VEL_P': (4.0, 'AP_Float', '水平速度制御P（Direct Phase調整値）'),
     'PSC_NE_VEL_I': (2.5, 'AP_Float', '水平速度制御I（旧PSC_VELXY_I）'),
     'PSC_NE_VEL_D': (1.0, 'AP_Float', '水平速度制御D（旧PSC_VELXY_D）'),
 

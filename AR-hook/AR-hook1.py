@@ -542,6 +542,7 @@ _camera_stream_lock = threading.Lock()
 _camera_stream_jpeg = None
 # ───── 状態変数 ─────
 running = True
+ar_tracking_enabled = threading.Event()
 recording = True  # ← 既定は常に記録（AR_HOOK_MANUAL_RECORDING=1 で r/s 手動切替）
 recording_lock = threading.Lock()
 recording_session = None
@@ -3145,23 +3146,9 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                         if _attitude_freshness.warning_due():
                             _print_stale_attitude_warning(attitude_age_s)
                     else:
-                        # ✅ target の書き換えは commit_target_command() に集約する
-                        #    （水平偏差クランプ → レートリミッタの順で制限。
-                        #      計測値 target_x/y/z での直接上書きは廃止）
-                        target_cmd = commit_target_command(
-                            target_x,
-                            target_y,
-                            # NEDのDown(Z)方向もマーカー位置に追随
-                            target_z,
-                            source="camera",
-                            apply_rate_limit=True,
-                        )
-                        # ✅ target は REF原点基準のローカルNED（Down）で保持し、
-                        #    送信時に home 相対高度へ変換します（高度基準の統一）。
+                        # 追従待機中もマーカーの計測値を更新する。
                         with io_lock:
                             _coord_source_log = coord_source  # ✅ 座標変換ソースをCSV記録用に保存
-                            # ✅ 送信値と原点はロック内で確定させる（キー操作スレッドとの競合防止）
-                            send_x, send_y, send_z = target_cmd
                             home_down_m = gps_origin['z']
                             target_ready = initial_target_set
 
@@ -3191,9 +3178,14 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                         # 送信は send_setpoint() → 通信部の _send_lock で直列化される。
                         # ここは io_lock を保持していない区間なので、取得順序（io_lock → 通信部の _send_lock）に反しない。
                         # 自動で誘導目標コマンドを送信
-                        if can_send_guided_setpoint(
+                        if ar_tracking_enabled.is_set() and can_send_guided_setpoint(
                             guided_mode_active, target_ready, home_down_m
                         ):
+                            send_x, send_y, send_z = commit_target_command(
+                                target_x, target_y, target_z,
+                                source="camera",
+                                apply_rate_limit=True,
+                            )
                             # ✅ クランプ・レート制限を適用した目標（target_cmd）を送る。
                             #    ローカル Down → 送信 alt の変換は send_local_target() に集約し、
                             #    MAV_FRAME_GLOBAL_RELATIVE_ALT_INT が要求する home 相対高度で送ります
@@ -3218,7 +3210,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                         motive_hand_cam = [float('nan'), float('nan'), float('nan')]
                     # ✅ 検出ロスト時は「保持 → 保持時間超過後に減衰復帰」で目標を更新する
                     #    自動移動中はカメラ経路の target 更新を抑止する。
-                    if not auto_start_suppress:
+                    if ar_tracking_enabled.is_set() and not auto_start_suppress:
                         update_target_on_detection_lost(comm)
             else:
                 # ids is None
@@ -3236,7 +3228,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                     motive_hand_cam = [float('nan'), float('nan'), float('nan')]
                 # ✅ 検出ロスト時は「保持 → 保持時間超過後に減衰復帰」で目標を更新する
                 #    自動移動中はカメラ経路の target 更新を抑止する。
-                if not auto_start_suppress:
+                if ar_tracking_enabled.is_set() and not auto_start_suppress:
                     update_target_on_detection_lost(comm)
 
             now = time.monotonic()
@@ -3461,7 +3453,7 @@ def control_loop(comm):
         print("  ※ 機首は目標 yaw で固定（既定 {:.1f}° = 北）。".format(
             TARGET_YAW_SEND_DEG))
         print("    機首を 180°（南）に固定している場合、m=北 は「後退」になります。")
-        print("  ※ ArUco追跡動作中は、マーカー検出により目標が自動更新されます")
+        print("  Enter : AR追従を開始する（起動時は待機、マーカー計測は継続）")
         print("="*60)
         if MANUAL_RECORDING_ENABLED:
             print("CSV待機中 (r: 記録開始 / s: 停止して保存 / q: 終了)")
@@ -3469,6 +3461,10 @@ def control_loop(comm):
         while running:
             key, moved, echo = get_key(), False, None
             if key == 'q': running = False; break
+            elif key in ('\r', '\n'):
+                if not ar_tracking_enabled.is_set():
+                    ar_tracking_enabled.set()
+                    print("✓ AR追従を有効にしました（GUIDEDで離陸後、マーカー検出時に目標を更新）")
             elif MANUAL_RECORDING_ENABLED and key == 'r':
                 start_recording()
             elif MANUAL_RECORDING_ENABLED and key == 's':
