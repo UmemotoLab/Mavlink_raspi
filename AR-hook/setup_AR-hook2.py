@@ -191,7 +191,7 @@ params_to_set = {
     'PSC_D_ACC_I': (0.1, 'AP_Float', '垂直加速度制御I（旧PSC_ACCZ_I 1.0から現ファームスケールに変更）'),
 
     # === 水平制御PID ===
-    'PSC_NE_POS_P': (4.0, 'AP_Float', '水平位置制御P（Direct Phase調整値）'),
+    'PSC_NE_POS_P': (2.0, 'AP_Float', '水平位置制御P（Direct Phase調整値）'),
     'PSC_NE_VEL_P': (5.0, 'AP_Float', '水平速度制御P（Direct Phase調整値）'),
     'PSC_NE_VEL_I': (2.5, 'AP_Float', '水平速度制御I（旧PSC_VELXY_I）'),
     'PSC_NE_VEL_D': (1.0, 'AP_Float', '水平速度制御D（旧PSC_VELXY_D）'),
