@@ -76,7 +76,7 @@ MAV_MODE_FLAG_SAFETY_ARMED = 128
 ARHOOK_DIFFS = {
     "GUID_TIMEOUT": (30.0, "AP_Float"),
     "GUID_OPTIONS": (64, "AP_Int32"),
-    "PSC_NE_POS_P": (4.0, "AP_Float"),
+    "PSC_NE_POS_P": (2.0, "AP_Float"),
     "PSC_NE_VEL_P": (5.0, "AP_Float"),
     "ATC_RAT_RLL_P": (0.06, "AP_Float"),
     "ATC_RAT_RLL_I": (0.07, "AP_Float"),
