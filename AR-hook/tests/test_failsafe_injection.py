@@ -188,6 +188,9 @@ def _snapshot_state(heartbeat_seq=0, attitude_seq=0, position_seq=0,
         armed=armed,
         attitude=attitude,
         position=position,
+        position_age_s=0.0,
+        gps_fix_type=3 if position is not None else 0,
+        gps_fix_age_s=0.0,
         link_lost=link_lost,
     )
 
@@ -236,10 +239,13 @@ class ScriptedComm(RecordingComm):
         return _snapshot_state(
             self.heartbeat_seq,
             self.attitude_seq,
-            0,
+            int(now / 0.1) + 1,
             guided=self._hb_state[0],
             armed=self._hb_state[1],
             attitude=self._attitude,
+            position=types.SimpleNamespace(
+                lat=360757800, lon=1362132900, alt=0, relative_alt=0, vz=0,
+            ),
         )
 
 

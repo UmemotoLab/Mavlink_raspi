@@ -128,6 +128,9 @@ TAKEOFF_STABLE_MAX_TILT_RAD = math.radians(5.0)
 TAKEOFF_STABLE_MAX_SPEED_MPS = 0.10
 TAKEOFF_STABLE_ALT_ERROR_M = 0.10
 TAKEOFF_POSITION_MAX_AGE_S = 0.5
+HOME_STABLE_DURATION_S = 2.0
+HOME_MAX_ALT_SPAN_M = 0.10
+HOME_MAX_REL_ALT_M = 0.20
 # GUIDED+armed を検出して 3 秒後に自動で NAV_TAKEOFF を送る従来動作。
 # スペースキー離陸を既定の運用にするため、既定は無効（0）。AR_HOOK_AUTO_TAKEOFF=1 で復活。
 AUTO_TAKEOFF_ENV_VAR = "AR_HOOK_AUTO_TAKEOFF"
@@ -1436,6 +1439,10 @@ def start_takeoff_hold(comm):
     with io_lock:
         if takeoff_hold_active:
             return False
+        if (not math.isfinite(gps_origin['z'])
+                or last_gps_position_s is None
+                or time.monotonic() - last_gps_position_s > TAKEOFF_POSITION_MAX_AGE_S):
+            return False
         takeoff_hold_active = True
         if (last_gps_position_s is not None
                 and time.monotonic() - last_gps_position_s <= TAKEOFF_POSITION_MAX_AGE_S
@@ -1486,6 +1493,8 @@ def request_space_takeoff(comm):
         print("⚠ スペース離陸: 未 armed のため送信しません（先に arm してください）")
         return False
     if not start_takeoff_hold(comm):
+        if not takeoff_hold_active:
+            print("⚠ 離陸待機: GPS 3D Fix と地上の高度・鉛直速度の安定を確認してください")
         return False
     space_takeoff_sent = True
     space_takeoff_alt = float(TAKEOFF_ALT)
@@ -1980,11 +1989,12 @@ def monitor_vehicle(comm):
     global vehicle_armed_confirmed, takeoff_hold_active, takeoff_hold_xy, last_gps_position_s
     guided, armed, takeoff_sent, takeoff_reached = False, False, False, False
     start_time = 0
-    gps_origin_set = False
+    home_samples = deque()
     last_heartbeat_seq = -1
     last_attitude_seq = -1
     last_position_seq = -1
     stable_since_s = None
+    print("ℹ 離陸待機: 地上でGPS 3D Fixと高度・鉛直速度の安定を確認します")
     while running:
         state = comm.snapshot()
         if state.link_lost:
@@ -1993,6 +2003,15 @@ def monitor_vehicle(comm):
             running = False
             break
         update_landing_status(state)
+        gps_fix_valid = (
+            state.gps_fix_type >= 3
+            and state.gps_fix_age_s <= TAKEOFF_POSITION_MAX_AGE_S
+        )
+        if not gps_fix_valid:
+            with io_lock:
+                if not (takeoff_hold_active or takeoff_sent or space_takeoff_sent):
+                    home_samples.clear()
+                    gps_origin['z'] = float('nan')
         if state.heartbeat_seq != last_heartbeat_seq:
             last_heartbeat_seq = state.heartbeat_seq
             hb = state.heartbeat
@@ -2085,13 +2104,35 @@ def monitor_vehicle(comm):
                 now_s = time.monotonic()
                 with io_lock:
                     # ✅ 原点関連（gps_origin / gps_now / target）の読み書きは必ずこのロック内
-                    if not gps_origin_set:
-                        gps_origin['x'] = north
-                        gps_origin['y'] = east
-                        # 離陸地点（EKF home）の Down。起動が離陸後でも home 基準で求まります。
-                        gps_origin['z'] = home_down_from_position(alt_amsl, alt_rel)
-                        gps_origin_set = True
-                        origin_log = (north, east, gps_origin['z'])
+                    if not (takeoff_hold_active or takeoff_sent or space_takeoff_sent):
+                        if (not gps_fix_valid or (pos.lat == 0 and pos.lon == 0)
+                                or not math.isfinite(alt_amsl)
+                                or not abs(alt_rel) <= HOME_MAX_REL_ALT_M
+                                or not abs(getattr(pos, 'vz', math.inf) / 100) <= TAKEOFF_STABLE_MAX_SPEED_MPS
+                                or not state.position_age_s <= TAKEOFF_POSITION_MAX_AGE_S):
+                            home_samples.clear()
+                            gps_origin['z'] = float('nan')
+                        else:
+                            if (home_samples and now_s - home_samples[-1][0]
+                                    > TAKEOFF_POSITION_MAX_AGE_S):
+                                home_samples.clear()
+                                gps_origin['z'] = float('nan')
+                            home_down = home_down_from_position(alt_amsl, alt_rel)
+                            if (math.isfinite(gps_origin['z'])
+                                    and abs(home_down - gps_origin['z']) > HOME_MAX_ALT_SPAN_M):
+                                home_samples.clear()
+                                gps_origin['z'] = float('nan')
+                            home_samples.append((now_s, alt_amsl, alt_rel, home_down))
+                            while (len(home_samples) > 1
+                                   and now_s - home_samples[1][0] >= HOME_STABLE_DURATION_S):
+                                home_samples.popleft()
+                            if any(max(values) - min(values) > HOME_MAX_ALT_SPAN_M
+                                   for values in list(zip(*home_samples))[1:]):
+                                gps_origin['z'] = float('nan')
+                            elif now_s - home_samples[0][0] >= HOME_STABLE_DURATION_S:
+                                if not math.isfinite(gps_origin['z']):
+                                    gps_origin.update(x=north, y=east, z=home_down)
+                                    origin_log = (north, east, home_down)
                     gps_now.update({'x': north, 'y': east, 'z': down})
                     if (last_gps_position_s is None
                             or now_s - last_gps_position_s > TAKEOFF_POSITION_MAX_AGE_S):

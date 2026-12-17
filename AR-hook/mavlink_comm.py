@@ -144,6 +144,8 @@ class MavlinkState:
     guided_raw: bool = False                    # 直近の採用フレームの guided
     heartbeat_src_system: Optional[int] = None
     heartbeat_src_component: Optional[int] = None
+    gps_fix_type: int = 0
+    gps_fix_age_s: float = float("nan")
     rejected_heartbeats: int = 0                # 送信元が許容外で無視した件数
     link_lost: bool = False
     last_error: Optional[BaseException] = None
@@ -529,6 +531,8 @@ class MavlinkComm:
         self._position = None
         self._position_seq = 0
         self._position_at = 0.0
+        self._gps_fix_type = 0
+        self._gps_fix_at = 0.0
         self._attitude = None
         self._attitude_seq = 0
         self._attitude_at = 0.0
@@ -766,6 +770,9 @@ class MavlinkComm:
                 self._position = message
                 self._position_seq += 1
                 self._position_at = now
+            elif msg_type == "GPS_RAW_INT":
+                self._gps_fix_type = message.fix_type
+                self._gps_fix_at = now
             elif msg_type == "ATTITUDE":
                 self._attitude = message
                 self._attitude_seq += 1
@@ -798,6 +805,8 @@ class MavlinkComm:
                 position=self._position,
                 position_seq=self._position_seq,
                 position_age_s=_age_seconds(now, self._position_at),
+                gps_fix_type=self._gps_fix_type,
+                gps_fix_age_s=_age_seconds(now, self._gps_fix_at),
                 attitude=self._attitude,
                 attitude_seq=self._attitude_seq,
                 attitude_age_s=_age_seconds(now, self._attitude_at),

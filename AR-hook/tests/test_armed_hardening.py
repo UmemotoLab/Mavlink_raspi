@@ -18,6 +18,7 @@ import contextlib
 import io
 import os
 import sys
+import types
 
 ARHOOK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ARHOOK_DIR not in sys.path:
@@ -442,6 +443,13 @@ class ScriptedSnapshotComm:
             _when, guided, armed = self.events[self._index]
             self._comm._handle_message(make_heartbeat(
                 armed=armed, custom_mode=4 if guided else 0
+            ))
+            self._comm._handle_message(types.SimpleNamespace(
+                get_type=lambda: "GPS_RAW_INT", fix_type=3,
+            ))
+            self._comm._handle_message(types.SimpleNamespace(
+                get_type=lambda: "GLOBAL_POSITION_INT",
+                lat=360757800, lon=1362132900, alt=0, relative_alt=0, vz=0,
             ))
             self._index += 1
         if self.clock.now >= self.stop_at:

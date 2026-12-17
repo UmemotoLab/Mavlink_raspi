@@ -526,6 +526,8 @@ class _MonitorComm:
             attitude_seq=position_seq,
             attitude_age_s=attitude_age_s,
             position_age_s=0.0,
+            gps_fix_type=3,
+            gps_fix_age_s=0.0,
             position_seq=position_seq,
             heartbeat=object(),
             guided=True,

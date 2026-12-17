@@ -174,13 +174,14 @@ class _AltitudeComm(RecordingComm):
     """GUIDED/armed と home 相対高度を仮想時計で与える通信部モック。"""
 
     def __init__(self, module, clock, rel_alt=0.0, stop_at=3.0,
-                 guided=True, armed=True):
+                 guided=True, armed=True, vz=0):
         super().__init__(clock)
         self.module = module
         self.rel_alt = float(rel_alt)
         self.stop_at = float(stop_at)
         self.guided = bool(guided)
         self.armed = bool(armed)
+        self.vz = vz
 
     def snapshot(self):
         now = self.clock.now
@@ -201,6 +202,7 @@ class _AltitudeComm(RecordingComm):
                 lon=int(round(lon * 1e7)),
                 alt=int(round(alt * 1000)),
                 relative_alt=int(round(self.rel_alt * 1000)),
+                vz=self.vz,
             ),
         )
 
@@ -210,6 +212,31 @@ def _run_monitor_logged(module, comm):
         _run_monitor(module, comm)
 
 
+def _mark_home_ready(module):
+    module.gps_origin["z"] = 0.0
+    module.last_gps_position_s = module.time.monotonic()
+
+
+@pytest.mark.parametrize("rel_alt,vz", [(0.0, -140), (-138.0, 0)])
+def test_takeoff_waits_for_stable_home(rel_alt, vz):
+    clock = FakeClock(0.0)
+    module = _load_module(clock=clock)
+    module.guided_mode_active = module.vehicle_armed_confirmed = True
+    comm = _AltitudeComm(module, clock, rel_alt=rel_alt, stop_at=2.6, vz=vz)
+    assert not module.request_space_takeoff(comm)
+    _run_monitor_logged(module, comm)
+    assert not module.request_space_takeoff(comm)
+    assert not comm.takeoffs
+
+    module.running = True
+    comm.rel_alt = 0.0
+    comm.vz = 0
+    comm.stop_at = clock.now + 2.6
+    _run_monitor_logged(module, comm)
+    assert module.request_space_takeoff(comm)
+    assert len(comm.takeoffs) == 1
+
+
 # ───── 1. スペースキー離陸（1 回だけ）─────
 def test_space_key_sends_nav_takeoff_once_and_ignores_key_repeat():
     """スペースを押し続けても NAV_TAKEOFF は 1 回だけ（送信済みフラグ）。"""
@@ -217,6 +244,7 @@ def test_space_key_sends_nav_takeoff_once_and_ignores_key_repeat():
     module.running = True
     module.guided_mode_active = True
     module.vehicle_armed_confirmed = True
+    _mark_home_ready(module)
     comm = RecordingComm()
     key = module.SPACE_TAKEOFF_KEY
     assert key == " "
@@ -255,6 +283,7 @@ def test_space_requires_a_new_press_after_reaching_takeoff_height():
     clock = FakeClock()
     module = _load_module(clock=clock)
     module.guided_mode_active = module.vehicle_armed_confirmed = True
+    _mark_home_ready(module)
     comm = _LandingComm(clock)
 
     def advance_to_takeoff_height(seconds):
@@ -332,6 +361,7 @@ def test_keyboard_thread_survives_idle_polls_then_accepts_space():
     module.running = True
     module.guided_mode_active = True
     module.vehicle_armed_confirmed = True
+    _mark_home_ready(module)
     comm = RecordingComm()
 
     output = _run_control_loop(module, comm, [None, None, " "])
@@ -351,6 +381,7 @@ def test_control_loop_survives_termios_restore_type_error():
     module.running = True
     module.guided_mode_active = True
     module.vehicle_armed_confirmed = True
+    _mark_home_ready(module)
     comm = RecordingComm()
 
     errors = []
@@ -403,6 +434,7 @@ def test_space_key_is_one_shot_after_confirmation():
     module.running = True
     module.guided_mode_active = True
     module.vehicle_armed_confirmed = True
+    _mark_home_ready(module)
     comm = RecordingComm()
     assert module.request_space_takeoff(comm) is True
     assert module.request_space_takeoff(comm) is False
@@ -429,6 +461,7 @@ def test_takeoff_altitude_env_override():
     # 離陸指令にも反映される
     module.guided_mode_active = True
     module.vehicle_armed_confirmed = True
+    _mark_home_ready(module)
     comm = RecordingComm()
     assert module.request_space_takeoff(comm) is True
     assert comm.takeoffs[0]["alt_m"] == pytest.approx(2.4)
@@ -445,6 +478,7 @@ def test_reach_detection_and_initial_target_follow_takeoff_altitude():
     clock = FakeClock(0.0)
     module = _load_module(clock=clock)
     module.running = True
+    _mark_home_ready(module)
     comm = _AltitudeComm(module, clock, rel_alt=1.40, stop_at=3.0)
     module.guided_mode_active = module.vehicle_armed_confirmed = True
     assert module.request_space_takeoff(comm)
@@ -458,6 +492,7 @@ def test_reach_detection_and_initial_target_follow_takeoff_altitude():
     clock2 = FakeClock(0.0)
     module2 = _load_module(clock=clock2)
     module2.running = True
+    _mark_home_ready(module2)
     comm2 = _AltitudeComm(module2, clock2, rel_alt=1.30, stop_at=2.0)
     module2.guided_mode_active = module2.vehicle_armed_confirmed = True
     assert module2.request_space_takeoff(comm2)
@@ -470,6 +505,7 @@ def test_reach_threshold_scales_with_env_altitude():
     module = _load_module({"AR_HOOK_TAKEOFF_ALT_M": "2.0"}, clock=clock)
     module.running = True
     # 2.0 × 0.9 = 1.8 m を満たす 1.85 m
+    _mark_home_ready(module)
     comm = _AltitudeComm(module, clock, rel_alt=1.85, stop_at=3.0)
     module.guided_mode_active = module.vehicle_armed_confirmed = True
     assert module.request_space_takeoff(comm)
