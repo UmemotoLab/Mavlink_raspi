@@ -2812,10 +2812,17 @@ class CargoTracking:
             if detected:
                 self.last_detection_at = now
 
+            # 機体の静止確認は位置・速度で継続し、カメラの一時欠測でリセットしない。
+            if self.last_goal is not None and self.position_is_stable(
+                    comm, current, (*self.last_goal, down)):
+                if self.arrival_since is None:
+                    self.arrival_since = now
+            else:
+                self.arrival_since = None
+
             if (not self.holding and self.last_valid_at is not None
                     and now - self.last_valid_at >= TARGET_LOST_HOLD_S):
                 self.candidate = None
-                self.arrival_since = None
                 if self.send_goal(comm, current[:2], home_down, "camera_hold") is not None:
                     self.holding = True
                     print("ℹ 荷物を見失ったため水平位置を保持します（再検出待ち）")
@@ -2823,21 +2830,18 @@ class CargoTracking:
 
             if not detected:
                 self.candidate = None
-                self.arrival_since = None
                 return
             xy = cargo_ned[:2]
             if (self.candidate is None
                     or now - self.last_sample_at > AR_CARGO_MAX_SAMPLE_GAP_S
                     or math.dist(cargo_ned, self.candidate) > AR_CARGO_STABLE_RADIUS_M):
                 self.candidate, self.candidate_since = cargo_ned, now
-                self.arrival_since = None
             self.last_sample_at = now
             if now - self.candidate_since < AR_CARGO_STABLE_S:
                 return
 
             self.last_valid_at = now
-            if not self.holding and self.last_goal is not None and (
-                    self.check_horizontal_arrival(comm, cargo_ned, current, home_down, now)):
+            if self.check_horizontal_arrival(comm, cargo_ned, current, home_down, now):
                 return
             limited, _ = clamp_target_deviation(
                 (*xy, down), current, TARGET_MAX_OFFSET_M,
@@ -2849,6 +2853,9 @@ class CargoTracking:
                 return
             goal = self.send_goal(comm, xy, home_down, "camera")
             if goal is not None:
+                if (self.last_goal is None
+                        or math.dist(goal[:2], self.last_goal) >= AR_CARGO_MIN_TARGET_CHANGE_M):
+                    self.arrival_since = None
                 self.last_goal, self.last_sent_at = goal[:2], now
                 if self.holding:
                     self.holding = False
@@ -2866,13 +2873,9 @@ class CargoTracking:
                 and math.hypot(pos.vx, pos.vy, pos.vz) / 100 <= TAKEOFF_STABLE_MAX_SPEED_MPS)
 
     def check_horizontal_arrival(self, comm, cargo_ned, current, home_down, now):
-        approach_goal = (*cargo_ned[:2], self.request[0])
-        if not self.position_is_stable(comm, current, approach_goal):
-            self.arrival_since = None
-            return False
-        if self.arrival_since is None:
-            self.arrival_since = now
-        if now - self.arrival_since < AR_CARGO_ARRIVAL_STABLE_S:
+        if (self.arrival_since is None
+                or now - self.arrival_since < AR_CARGO_ARRIVAL_STABLE_S
+                or math.dist(current[:2], cargo_ned[:2]) > AR_CARGO_ARRIVAL_RADIUS_M):
             return False
 
         low_down = cargo_ned[2] - AR_CARGO_CLEARANCE_M

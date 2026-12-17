@@ -307,7 +307,8 @@ def test_cargo_tracking_holds_reacquires_and_times_out():
 
 
 # ───── 1. スペースキー離陸（1 回だけ）─────
-def test_cargo_tracking_descends_holds_ten_seconds_and_returns():
+@pytest.mark.parametrize("intermittent", [False, True])
+def test_cargo_tracking_descends_holds_ten_seconds_and_returns(intermittent):
     clock = FakeClock(0.0)
     module = _load_module(clock=clock)
     comm = RecordingComm(clock)
@@ -326,10 +327,13 @@ def test_cargo_tracking_descends_holds_ten_seconds_and_returns():
     low_reached_at = None
     return_started_at = None
 
-    for _ in range(220):
+    for frame in range(250):
         module.gps_now.update(module.target)
         module.last_gps_position_s = clock.monotonic()
-        tracking.update(comm, cargo)
+        missing = intermittent and tracking.cycle is None and frame % 5 == 4
+        tracking.update(comm, None if missing else cargo)
+        if missing:
+            assert tracking.cycle is None
         if (low_reached_at is None and tracking.dwell_since is not None):
             low_reached_at = clock.monotonic()
             assert module.target["z"] == pytest.approx(-0.6)
