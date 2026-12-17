@@ -237,6 +237,51 @@ def test_takeoff_waits_for_stable_home(rel_alt, vz):
     assert len(comm.takeoffs) == 1
 
 
+def test_cargo_tracking_holds_altitude_and_stops_after_loss():
+    clock = FakeClock(0.0)
+    module = _load_module(clock=clock)
+    comm = RecordingComm(clock)
+    module.guided_mode_active = module.vehicle_armed_confirmed = True
+    module.initial_target_set = True
+    module.gps_origin["z"] = 0.0
+    module.gps_now.update(x=0.0, y=0.0, z=-1.5)
+    module.target.update(x=0.0, y=0.0, z=-1.5)
+    module.ar_tracking_request = (-1.5,)
+    tracking = module.CargoTracking()
+
+    def update(cargo):
+        module.last_gps_position_s = clock.monotonic()
+        tracking.update(comm, cargo)
+
+    cargo = (0.0, -0.45, -0.10)
+    for _ in range(3):
+        update(cargo)
+        clock.advance(0.1)
+    assert not comm.setpoints
+    update(cargo)
+    assert len(comm.setpoints) == 1
+    assert module.target["y"] == pytest.approx(-0.45)
+    assert module.target["z"] == pytest.approx(-1.5)
+
+    for _ in range(7):
+        clock.advance(0.1)
+        update(cargo)
+    assert len(comm.setpoints) == 1
+
+    clock.advance(0.2)
+    update(None)
+    assert len(comm.setpoints) == 1
+    module.gps_now["y"] = -0.20
+    clock.advance(1.0)
+    update(None)
+    assert len(comm.setpoints) == 2
+    assert module.target["y"] == pytest.approx(-0.20)
+    assert module.target["z"] == pytest.approx(-1.5)
+    assert module.ar_tracking_request is None
+    update(cargo)
+    assert len(comm.setpoints) == 2
+
+
 # ───── 1. スペースキー離陸（1 回だけ）─────
 def test_space_key_sends_nav_takeoff_once_and_ignores_key_repeat():
     """スペースを押し続けても NAV_TAKEOFF は 1 回だけ（送信済みフラグ）。"""

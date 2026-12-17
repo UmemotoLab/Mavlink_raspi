@@ -90,6 +90,7 @@ from connection_config import (
     resolve_connection_from_args,
 )
 from target_limiter import (
+    clamp_target_deviation,
     frame_step_limit,
     limit_target,
     lost_target_desired,
@@ -153,6 +154,11 @@ TARGET_MAX_ALT_DOWN_M = 0.20  # 下降方向（NED Down の正側）の最大偏
 # 検出ロスト時: 最大 TARGET_LOST_HOLD_S 秒は目標を保持し、その後は
 # TARGET_LOST_DECAY_MPS で現在位置（水平）へ戻して自動復帰します。
 TARGET_LOST_HOLD_S = 1.00  # 目標を保持する最大時間 [s]
+AR_CARGO_STABLE_S = 0.30
+AR_CARGO_MAX_SAMPLE_GAP_S = 0.15
+AR_CARGO_STABLE_RADIUS_M = 0.05
+AR_CARGO_MIN_TARGET_CHANGE_M = 0.10
+AR_CARGO_MIN_SEND_INTERVAL_S = 0.50
 TARGET_LOST_DECAY_MPS = 0.15  # 保持時間超過後に現在位置へ戻る速度 [m/s]
 # 座標系の前提: クランプは target / gps_now と同じ「REF原点基準のローカル NED（Down）」で
 # 評価します。home 相対高度への変換は送信時（send_local_target）だけなので、
@@ -545,7 +551,8 @@ _camera_stream_lock = threading.Lock()
 _camera_stream_jpeg = None
 # ───── 状態変数 ─────
 running = True
-ar_tracking_enabled = threading.Event()
+ar_tracking_lock = threading.Lock()
+ar_tracking_request = None
 recording = True  # ← 既定は常に記録（AR_HOOK_MANUAL_RECORDING=1 で r/s 手動切替）
 recording_lock = threading.Lock()
 recording_session = None
@@ -1657,6 +1664,8 @@ def resend_target_if_due(comm, now_s=None):
         return False
     now = time.monotonic() if now_s is None else float(now_s)
     with io_lock:
+        if target_limit_log["source"] in ("camera", "camera_hold"):
+            return False
         last_sent_s = _last_setpoint_sent_s
         guided_active = guided_mode_active
         target_ready = initial_target_set
@@ -2213,6 +2222,7 @@ def commit_target_command(
     hold_active=False,
     hold_elapsed_s=0.0,
     decay_active=False,
+    preserve_altitude=False,
 ):
     """target を書き換える唯一の入口。
 
@@ -2259,6 +2269,12 @@ def commit_target_command(
     )
 
     with io_lock:
+        if preserve_altitude and (
+                info["invalid"] or limited[2] != desired_z
+                or target['z'] != desired_z
+                or not gps_now['z'] - TARGET_MAX_ALT_UP_M <= desired_z
+                <= gps_now['z'] + TARGET_MAX_ALT_DOWN_M):
+            return None
         if takeoff_hold_active:
             return target['x'], target['y'], target['z']
         target['x'], target['y'], target['z'] = limited
@@ -2724,6 +2740,95 @@ def estimate_detected_marker_poses(corners, detected_ids, camera_matrix, distort
     return id1_cam, id1_rvec_cam, cargo_pose, bool(len(obj_points))
 
 
+class CargoTracking:
+    """荷物中心の水平目標だけを、計測が安定したときに更新する。"""
+
+    def __init__(self):
+        self.request = None
+        self.candidate = None
+        self.candidate_since = None
+        self.last_sample_at = None
+        self.last_valid_at = None
+        self.last_goal = None
+        self.last_sent_at = None
+
+    def update(self, comm, cargo_ned, suppressed=False):
+        with ar_tracking_lock:
+            if self.request is not ar_tracking_request:
+                self.__init__()
+                self.request = ar_tracking_request
+            if self.request is None:
+                return
+            now = time.monotonic()
+            with io_lock:
+                home_down = gps_origin['z']
+                current = gps_now['x'], gps_now['y'], gps_now['z']
+                position_fresh = (
+                    last_gps_position_s is not None
+                    and now - last_gps_position_s <= TAKEOFF_POSITION_MAX_AGE_S
+                )
+                ready = initial_target_set and not takeoff_hold_active
+            if (suppressed or not vehicle_armed_confirmed
+                    or not can_send_guided_setpoint(guided_mode_active, ready, home_down)
+                    or not position_fresh or not all(map(math.isfinite, current))):
+                self.stop("飛行状態または位置データが追従条件を満たしていません")
+                return
+            down = self.request[0]
+            if not current[2] - TARGET_MAX_ALT_UP_M <= down <= current[2] + TARGET_MAX_ALT_DOWN_M:
+                self.stop("保持高度を維持できる範囲を外れました")
+                return
+
+            if (self.last_valid_at is not None
+                    and now - self.last_valid_at >= TARGET_LOST_HOLD_S):
+                self.send_goal(comm, current[:2], home_down, "camera_hold")
+                if ar_tracking_request is not None:
+                    self.stop("荷物を見失ったため、現在の水平位置を保持します")
+                return
+
+            if cargo_ned is None or not all(map(math.isfinite, cargo_ned)):
+                self.candidate = None
+                return
+            xy = cargo_ned[:2]
+            if (self.candidate is None
+                    or now - self.last_sample_at > AR_CARGO_MAX_SAMPLE_GAP_S
+                    or math.dist(xy, self.candidate) > AR_CARGO_STABLE_RADIUS_M):
+                self.candidate, self.candidate_since = xy, now
+            self.last_sample_at = now
+            if now - self.candidate_since < AR_CARGO_STABLE_S:
+                return
+
+            self.last_valid_at = now
+            limited, _ = clamp_target_deviation(
+                (*xy, down), current, TARGET_MAX_OFFSET_M,
+                TARGET_MAX_ALT_UP_M, TARGET_MAX_ALT_DOWN_M,
+            )
+            if self.last_goal is not None and (
+                    math.dist(limited[:2], self.last_goal) < AR_CARGO_MIN_TARGET_CHANGE_M
+                    or now - self.last_sent_at < AR_CARGO_MIN_SEND_INTERVAL_S):
+                return
+            goal = self.send_goal(comm, xy, home_down, "camera")
+            if goal is not None:
+                self.last_goal, self.last_sent_at = goal[:2], now
+
+    def send_goal(self, comm, xy, home_down, source):
+        goal = commit_target_command(
+            *xy, self.request[0], source=source, apply_rate_limit=False,
+            preserve_altitude=True,
+        )
+        if goal is None:
+            self.stop("保持高度を維持できる範囲を外れました")
+            return None
+        if send_local_target(comm, *goal, home_down) is not None:
+            return goal
+        return None
+
+    def stop(self, reason):
+        global ar_tracking_request
+        ar_tracking_request = None
+        self.__init__()
+        print(f"⚠ AR追従を停止: {reason}（再開は Enter）")
+
+
 def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
     global running, target, gps_now, current_yaw_deg, initial_target_set, guided_mode_active
     global last_center_cam, last_rvec_cargo
@@ -2791,6 +2896,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
     warned_missing_sensor_timestamp = False
     last_camera_pose_match_warning = 0.0
     last_stream_frame_time = 0.0
+    cargo_tracking = CargoTracking()
     try:
         while running:
             # ✅ 自動移動（AR_HOOK_AUTO_START=1）の 1 フレーム分を進める。
@@ -2800,11 +2906,13 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
             auto_start_suppress = auto_start_update(comm)
             ar_cargo_ned = None
             ar_target_ned = None
+            tracking_cargo_ned = None
             ar_hand_camera = None
             ret, img, frame_timestamp_s, warned_missing_sensor_timestamp = read_camera_frame(
                 picam2, cap, warned_missing_sensor_timestamp,
             )
             if not ret or img is None:
+                cargo_tracking.update(comm, None, auto_start_suppress)
                 time.sleep(0.01)
                 continue
             fps_frame_count += 1
@@ -3190,9 +3298,6 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                         # 追従待機中もマーカーの計測値を更新する。
                         with io_lock:
                             _coord_source_log = coord_source  # ✅ 座標変換ソースをCSV記録用に保存
-                            home_down_m = gps_origin['z']
-                            target_ready = initial_target_set
-
                             cargo_center_world['x'] = cargo_x
                             cargo_center_world['y'] = cargo_y
                             cargo_center_world['z'] = cargo_z
@@ -3216,24 +3321,11 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                             cargo_center_cam_x = u - W / 2.0
                             cargo_center_cam_y = v - H / 2.0
 
-                        # 送信は send_setpoint() → 通信部の _send_lock で直列化される。
-                        # ここは io_lock を保持していない区間なので、取得順序（io_lock → 通信部の _send_lock）に反しない。
-                        # 自動で誘導目標コマンドを送信
-                        if ar_tracking_enabled.is_set() and can_send_guided_setpoint(
-                            guided_mode_active, target_ready, home_down_m
-                        ):
-                            send_x, send_y, send_z = commit_target_command(
-                                target_x, target_y, target_z,
-                                source="camera",
-                                apply_rate_limit=True,
-                            )
-                            # ✅ クランプ・レート制限を適用した目標（target_cmd）を送る。
-                            #    ローカル Down → 送信 alt の変換は send_local_target() に集約し、
-                            #    MAV_FRAME_GLOBAL_RELATIVE_ALT_INT が要求する home 相対高度で送ります
-                            #    （旧実装は REF_ALT 基準の高度をそのまま送っていた）。
-                            # ヨーはユーザー設定（TARGET_YAW_DEG / AR_HOOK_TARGET_YAW_DEG）に従う
-                            # （send_local_target() が TARGET_YAW_SEND_DEG を渡す）。
-                            send_local_target(comm, send_x, send_y, send_z, home_down_m)
+                        if not used_last_center:
+                            tracking_cargo_ned = ar_cargo_ned
+                            request = ar_tracking_request
+                            if request is not None:
+                                ar_target_ned = (cargo_x, cargo_y, request[0])
 
                 else:
                     # 荷物が検出されていない場合
@@ -3249,10 +3341,6 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                         hand_cam_raw = [float('nan'), float('nan'), float('nan')]
                         motive_cargo_cam = [float('nan'), float('nan'), float('nan')]
                         motive_hand_cam = [float('nan'), float('nan'), float('nan')]
-                    # ✅ 検出ロスト時は「保持 → 保持時間超過後に減衰復帰」で目標を更新する
-                    #    自動移動中はカメラ経路の target 更新を抑止する。
-                    if ar_tracking_enabled.is_set() and not auto_start_suppress:
-                        update_target_on_detection_lost(comm)
             else:
                 # ids is None
                 with io_lock:
@@ -3267,11 +3355,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                     hand_cam_raw = [float('nan'), float('nan'), float('nan')]
                     motive_cargo_cam = [float('nan'), float('nan'), float('nan')]
                     motive_hand_cam = [float('nan'), float('nan'), float('nan')]
-                # ✅ 検出ロスト時は「保持 → 保持時間超過後に減衰復帰」で目標を更新する
-                #    自動移動中はカメラ経路の target 更新を抑止する。
-                if ar_tracking_enabled.is_set() and not auto_start_suppress:
-                    update_target_on_detection_lost(comm)
-
+            cargo_tracking.update(comm, tracking_cargo_ned, auto_start_suppress)
             now = time.monotonic()
             if now - last_print_time >= 1.0:
                 measured_fps = fps_frame_count / max(now - fps_window_started, 1e-6)
@@ -3461,6 +3545,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
             cv2.destroyAllWindows()
 # ───── キーボード操作 ─────
 def control_loop(comm):
+    global ar_tracking_request
     global running, target, initial_target_set
     # 端末（TTY）の初期化失敗でスレッドを落とさない。
     # stdin が /dev/null やパイプの場合、termios.tcgetattr() は
@@ -3494,7 +3579,7 @@ def control_loop(comm):
         print("  ※ 機首は目標 yaw で固定（既定 {:.1f}° = 北）。".format(
             TARGET_YAW_SEND_DEG))
         print("    機首を 180°（南）に固定している場合、m=北 は「後退」になります。")
-        print("  Enter : AR追従を開始する（起動時は待機、マーカー計測は継続）")
+        print("  Enter : 荷物の水平追従を開始する（離陸後の水平保持が安定してから）")
         print("="*60)
         if MANUAL_RECORDING_ENABLED:
             print("CSV待機中 (r: 記録開始 / s: 停止して保存 / q: 終了)")
@@ -3503,9 +3588,18 @@ def control_loop(comm):
             key, moved, echo = get_key(), False, None
             if key == 'q': running = False; break
             elif key in ('\r', '\n'):
-                if not ar_tracking_enabled.is_set():
-                    ar_tracking_enabled.set()
-                    print("✓ AR追従を有効にしました（GUIDEDで離陸後、マーカー検出時に目標を更新）")
+                with ar_tracking_lock:
+                    if ar_tracking_request is None:
+                        with io_lock:
+                            down = target['z']
+                            ready = initial_target_set and not takeoff_hold_active
+                            home_down = gps_origin['z']
+                        if (vehicle_armed_confirmed and math.isfinite(down)
+                                and can_send_guided_setpoint(guided_mode_active, ready, home_down)):
+                            ar_tracking_request = (down,)
+                            print(f"✓ AR追従を有効化: 荷物位置の安定待ち（保持 D={down:.3f} m）")
+                        else:
+                            print("⚠ AR追従待機: GUIDEDで離陸し、水平保持が安定してから Enter を押してください")
             elif MANUAL_RECORDING_ENABLED and key == 'r':
                 start_recording()
             elif MANUAL_RECORDING_ENABLED and key == 's':
@@ -3536,7 +3630,12 @@ def control_loop(comm):
                 # t（基準点復帰）も同じクランプを通るため、現在位置から上限を超える
                 # 場合は安全側で頭打ちになり、再度押すと残りへ段階的に近づく。
                 # NED の対応: u=南(-N) / m=北(+N) / h=東(+E) / l=西(-W)。
-                desired = dict(target)
+                with ar_tracking_lock:
+                    if ar_tracking_request is not None:
+                        ar_tracking_request = None
+                        print("ℹ キー操作に切り替えたためAR追従を停止しました（再開は Enter）")
+                    with io_lock:
+                        desired = dict(target)
                 if key == 'u': desired['x'] -= STEP; echo = "u South (-N)"
                 elif key == 'm': desired['x'] += STEP; echo = "m North (+N)"
                 elif key == 'h': desired['y'] += STEP; echo = "h East (+E)"
