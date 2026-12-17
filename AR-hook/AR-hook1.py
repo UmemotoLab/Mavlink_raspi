@@ -154,11 +154,20 @@ TARGET_MAX_ALT_DOWN_M = 0.20  # 下降方向（NED Down の正側）の最大偏
 # 検出ロスト時: 最大 TARGET_LOST_HOLD_S 秒は目標を保持し、その後は
 # TARGET_LOST_DECAY_MPS で現在位置（水平）へ戻して自動復帰します。
 TARGET_LOST_HOLD_S = 1.00  # 目標を保持する最大時間 [s]
+AR_CARGO_LOSS_TIMEOUT_S = 10.0
 AR_CARGO_STABLE_S = 0.30
 AR_CARGO_MAX_SAMPLE_GAP_S = 0.15
 AR_CARGO_STABLE_RADIUS_M = 0.05
 AR_CARGO_MIN_TARGET_CHANGE_M = 0.10
 AR_CARGO_MIN_SEND_INTERVAL_S = 0.50
+AR_CARGO_ARRIVAL_RADIUS_M = 0.10
+AR_CARGO_ARRIVAL_STABLE_S = 1.0
+AR_CARGO_CLEARANCE_M = 0.50
+AR_CARGO_MIN_HOME_HEIGHT_M = 0.30
+AR_CARGO_VERTICAL_STEP_M = 0.10
+AR_CARGO_VERTICAL_TOLERANCE_M = 0.08
+AR_CARGO_DWELL_S = 10.0
+AR_CARGO_DESCENT_TIMEOUT_S = 30.0
 TARGET_LOST_DECAY_MPS = 0.15  # 保持時間超過後に現在位置へ戻る速度 [m/s]
 # 座標系の前提: クランプは target / gps_now と同じ「REF原点基準のローカル NED（Down）」で
 # 評価します。home 相対高度への変換は送信時（send_local_target）だけなので、
@@ -1664,7 +1673,8 @@ def resend_target_if_due(comm, now_s=None):
         return False
     now = time.monotonic() if now_s is None else float(now_s)
     with io_lock:
-        if target_limit_log["source"] in ("camera", "camera_hold"):
+        if target_limit_log["source"] in (
+                "camera", "camera_hold", "camera_descend", "camera_return"):
             return False
         last_sent_s = _last_setpoint_sent_s
         guided_active = guided_mode_active
@@ -2223,6 +2233,7 @@ def commit_target_command(
     hold_elapsed_s=0.0,
     decay_active=False,
     preserve_altitude=False,
+    require_exact_altitude=False,
 ):
     """target を書き換える唯一の入口。
 
@@ -2269,9 +2280,9 @@ def commit_target_command(
     )
 
     with io_lock:
-        if preserve_altitude and (
+        if (preserve_altitude or require_exact_altitude) and (
                 info["invalid"] or limited[2] != desired_z
-                or target['z'] != desired_z
+                or (preserve_altitude and target['z'] != desired_z)
                 or not gps_now['z'] - TARGET_MAX_ALT_UP_M <= desired_z
                 <= gps_now['z'] + TARGET_MAX_ALT_DOWN_M):
             return None
@@ -2741,7 +2752,7 @@ def estimate_detected_marker_poses(corners, detected_ids, camera_matrix, distort
 
 
 class CargoTracking:
-    """荷物中心の水平目標だけを、計測が安定したときに更新する。"""
+    """荷物上方への水平誘導と、到達後の降下・保持・復帰を管理する。"""
 
     def __init__(self):
         self.request = None
@@ -2749,8 +2760,15 @@ class CargoTracking:
         self.candidate_since = None
         self.last_sample_at = None
         self.last_valid_at = None
+        self.last_detection_at = None
+        self.holding = False
         self.last_goal = None
         self.last_sent_at = None
+        self.arrival_since = None
+        self.cycle = None
+        self.cycle_started_at = None
+        self.dwell_since = None
+        self.returning = False
 
     def update(self, comm, cargo_ned, suppressed=False):
         with ar_tracking_lock:
@@ -2773,42 +2791,155 @@ class CargoTracking:
                     or not position_fresh or not all(map(math.isfinite, current))):
                 self.stop("飛行状態または位置データが追従条件を満たしていません")
                 return
+            detected = cargo_ned is not None and all(map(math.isfinite, cargo_ned))
+            if self.last_detection_at is None:
+                self.last_detection_at = now
+            if self.cycle is not None:
+                if detected:
+                    self.last_detection_at = now
+                self.update_vertical_cycle(comm, current, cargo_ned if detected else None,
+                                           home_down, now)
+                return
+
             down = self.request[0]
             if not current[2] - TARGET_MAX_ALT_UP_M <= down <= current[2] + TARGET_MAX_ALT_DOWN_M:
                 self.stop("保持高度を維持できる範囲を外れました")
                 return
-
-            if (self.last_valid_at is not None
-                    and now - self.last_valid_at >= TARGET_LOST_HOLD_S):
-                self.send_goal(comm, current[:2], home_down, "camera_hold")
-                if ar_tracking_request is not None:
-                    self.stop("荷物を見失ったため、現在の水平位置を保持します")
+            if now - self.last_detection_at >= AR_CARGO_LOSS_TIMEOUT_S:
+                self.stop("荷物を10秒間連続で検出できませんでした")
                 return
 
-            if cargo_ned is None or not all(map(math.isfinite, cargo_ned)):
+            if detected:
+                self.last_detection_at = now
+
+            if (not self.holding and self.last_valid_at is not None
+                    and now - self.last_valid_at >= TARGET_LOST_HOLD_S):
                 self.candidate = None
+                self.arrival_since = None
+                if self.send_goal(comm, current[:2], home_down, "camera_hold") is not None:
+                    self.holding = True
+                    print("ℹ 荷物を見失ったため水平位置を保持します（再検出待ち）")
+                return
+
+            if not detected:
+                self.candidate = None
+                self.arrival_since = None
                 return
             xy = cargo_ned[:2]
             if (self.candidate is None
                     or now - self.last_sample_at > AR_CARGO_MAX_SAMPLE_GAP_S
-                    or math.dist(xy, self.candidate) > AR_CARGO_STABLE_RADIUS_M):
-                self.candidate, self.candidate_since = xy, now
+                    or math.dist(cargo_ned, self.candidate) > AR_CARGO_STABLE_RADIUS_M):
+                self.candidate, self.candidate_since = cargo_ned, now
+                self.arrival_since = None
             self.last_sample_at = now
             if now - self.candidate_since < AR_CARGO_STABLE_S:
                 return
 
             self.last_valid_at = now
+            if not self.holding and self.last_goal is not None and (
+                    self.check_horizontal_arrival(comm, cargo_ned, current, home_down, now)):
+                return
             limited, _ = clamp_target_deviation(
                 (*xy, down), current, TARGET_MAX_OFFSET_M,
                 TARGET_MAX_ALT_UP_M, TARGET_MAX_ALT_DOWN_M,
             )
-            if self.last_goal is not None and (
+            if not self.holding and self.last_goal is not None and (
                     math.dist(limited[:2], self.last_goal) < AR_CARGO_MIN_TARGET_CHANGE_M
                     or now - self.last_sent_at < AR_CARGO_MIN_SEND_INTERVAL_S):
                 return
             goal = self.send_goal(comm, xy, home_down, "camera")
             if goal is not None:
                 self.last_goal, self.last_sent_at = goal[:2], now
+                if self.holding:
+                    self.holding = False
+                    print("✓ 荷物の再検出が安定したため、AR追従を再開しました")
+
+    @staticmethod
+    def position_is_stable(comm, current, goal):
+        if (math.dist(current[:2], goal[:2]) > AR_CARGO_ARRIVAL_RADIUS_M
+                or abs(current[2] - goal[2]) > AR_CARGO_VERTICAL_TOLERANCE_M):
+            return False
+        state = comm.snapshot()
+        pos = state.position
+        return (pos is not None
+                and state.position_age_s <= TAKEOFF_POSITION_MAX_AGE_S
+                and math.hypot(pos.vx, pos.vy, pos.vz) / 100 <= TAKEOFF_STABLE_MAX_SPEED_MPS)
+
+    def check_horizontal_arrival(self, comm, cargo_ned, current, home_down, now):
+        approach_goal = (*cargo_ned[:2], self.request[0])
+        if not self.position_is_stable(comm, current, approach_goal):
+            self.arrival_since = None
+            return False
+        if self.arrival_since is None:
+            self.arrival_since = now
+        if now - self.arrival_since < AR_CARGO_ARRIVAL_STABLE_S:
+            return False
+
+        low_down = cargo_ned[2] - AR_CARGO_CLEARANCE_M
+        if home_down - low_down < AR_CARGO_MIN_HOME_HEIGHT_M:
+            self.stop("荷物上方の目標が離陸地点からの最低高度を下回ります")
+            return True
+        if low_down <= self.request[0] + AR_CARGO_VERTICAL_TOLERANCE_M:
+            self.stop("荷物の50 cm上が現在の保持高度と同等か、より高い位置です")
+            return True
+        self.cycle = cargo_ned
+        self.cycle_started_at = now
+        print("✓ 荷物の水平位置に到達しました。荷物の50 cm上へ降下します")
+        self.update_vertical_cycle(comm, current, cargo_ned, home_down, now)
+        return True
+
+    def update_vertical_cycle(self, comm, current, cargo_ned, home_down, now):
+        xy = self.cycle[:2]
+        low_down = self.cycle[2] - AR_CARGO_CLEARANCE_M
+        if not self.returning and (
+                now - self.last_detection_at >= TARGET_LOST_HOLD_S
+                or now - self.cycle_started_at >= AR_CARGO_DESCENT_TIMEOUT_S
+                or (cargo_ned is not None
+                    and math.dist(cargo_ned, self.cycle) > AR_CARGO_ARRIVAL_RADIUS_M)):
+            self.returning = True
+            print("⚠ 降下・保持を中断し、追従開始時の高度に戻ります")
+
+        if not self.returning and (
+                cargo_ned is None
+                or math.dist(current[:2], xy) > AR_CARGO_ARRIVAL_RADIUS_M):
+            self.dwell_since = None
+            return
+
+        destination_down = self.request[0] if self.returning else low_down
+        destination = (*xy, destination_down)
+        with io_lock:
+            previous_down = target['z']
+        if (abs(previous_down - destination_down) < 1e-6
+                and self.position_is_stable(comm, current, destination)):
+            if self.returning:
+                self.stop("追従開始時の高度まで復帰しました")
+                return
+            if self.dwell_since is None:
+                self.dwell_since = now
+                print("✓ 荷物の50 cm上で安定しました。10秒間保持します")
+            if now - self.dwell_since < AR_CARGO_DWELL_S:
+                return
+            self.returning = True
+            destination_down = self.request[0]
+            print("✓ 10秒間の保持が完了しました。追従開始時の高度に戻ります")
+        else:
+            self.dwell_since = None
+
+        if now - self.last_sent_at < AR_CARGO_MIN_SEND_INTERVAL_S:
+            return
+        if abs(current[2] - previous_down) > AR_CARGO_VERTICAL_TOLERANCE_M:
+            return
+        delta = max(-AR_CARGO_VERTICAL_STEP_M,
+                    min(AR_CARGO_VERTICAL_STEP_M, destination_down - previous_down))
+        if abs(delta) < 1e-6:
+            return
+        source = "camera_return" if self.returning else "camera_descend"
+        goal = commit_target_command(
+            *xy, previous_down + delta, source=source, apply_rate_limit=False,
+            require_exact_altitude=True,
+        )
+        if goal is not None and send_local_target(comm, *goal, home_down) is not None:
+            self.last_sent_at = now
 
     def send_goal(self, comm, xy, home_down, source):
         goal = commit_target_command(
@@ -3579,7 +3710,7 @@ def control_loop(comm):
         print("  ※ 機首は目標 yaw で固定（既定 {:.1f}° = 北）。".format(
             TARGET_YAW_SEND_DEG))
         print("    機首を 180°（南）に固定している場合、m=北 は「後退」になります。")
-        print("  Enter : 荷物の水平追従を開始する（離陸後の水平保持が安定してから）")
+        print("  Enter : 荷物への水平誘導・降下・保持・高度復帰を開始する")
         print("="*60)
         if MANUAL_RECORDING_ENABLED:
             print("CSV待機中 (r: 記録開始 / s: 停止して保存 / q: 終了)")

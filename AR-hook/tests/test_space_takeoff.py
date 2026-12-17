@@ -237,7 +237,7 @@ def test_takeoff_waits_for_stable_home(rel_alt, vz):
     assert len(comm.takeoffs) == 1
 
 
-def test_cargo_tracking_holds_altitude_and_stops_after_loss():
+def test_cargo_tracking_holds_reacquires_and_times_out():
     clock = FakeClock(0.0)
     module = _load_module(clock=clock)
     comm = RecordingComm(clock)
@@ -277,12 +277,75 @@ def test_cargo_tracking_holds_altitude_and_stops_after_loss():
     assert len(comm.setpoints) == 2
     assert module.target["y"] == pytest.approx(-0.20)
     assert module.target["z"] == pytest.approx(-1.5)
-    assert module.ar_tracking_request is None
-    update(cargo)
+    assert module.ar_tracking_request is not None
+    clock.advance(0.5)
+    update(None)
     assert len(comm.setpoints) == 2
+
+    for _ in range(5):
+        update(cargo)
+        clock.advance(0.09)
+    assert len(comm.setpoints) == 3
+    assert module.target["y"] == pytest.approx(-0.45)
+    assert module.target["z"] == pytest.approx(-1.5)
+
+    clock.advance(1.0)
+    update(None)
+    assert len(comm.setpoints) == 4
+    clock.advance(8.0)
+    update(None)
+    assert module.ar_tracking_request is not None
+
+    update(cargo)  # 1回だけの検出も連続ロスト時間をリセットする。
+    clock.advance(9.9)
+    update(None)
+    assert module.ar_tracking_request is not None
+    clock.advance(0.2)
+    update(None)
+    assert module.ar_tracking_request is None
+    assert len(comm.setpoints) == 4
 
 
 # ───── 1. スペースキー離陸（1 回だけ）─────
+def test_cargo_tracking_descends_holds_ten_seconds_and_returns():
+    clock = FakeClock(0.0)
+    module = _load_module(clock=clock)
+    comm = RecordingComm(clock)
+    comm.snapshot = lambda: types.SimpleNamespace(
+        position=types.SimpleNamespace(vx=0, vy=0, vz=0),
+        position_age_s=0.0,
+    )
+    module.guided_mode_active = module.vehicle_armed_confirmed = True
+    module.initial_target_set = True
+    module.gps_origin["z"] = 0.0
+    module.gps_now.update(x=0.0, y=0.0, z=-1.5)
+    module.target.update(x=0.0, y=0.0, z=-1.5)
+    module.ar_tracking_request = (-1.5,)
+    tracking = module.CargoTracking()
+    cargo = (0.0, -0.4, -0.1)
+    low_reached_at = None
+    return_started_at = None
+
+    for _ in range(220):
+        module.gps_now.update(module.target)
+        module.last_gps_position_s = clock.monotonic()
+        tracking.update(comm, cargo)
+        if (low_reached_at is None and tracking.dwell_since is not None):
+            low_reached_at = clock.monotonic()
+            assert module.target["z"] == pytest.approx(-0.6)
+        if tracking.returning and return_started_at is None:
+            return_started_at = clock.monotonic()
+        if module.ar_tracking_request is None:
+            break
+        clock.advance(0.1)
+
+    assert low_reached_at is not None and return_started_at is not None
+    assert return_started_at - low_reached_at >= 10.0
+    assert module.ar_tracking_request is None
+    assert module.target["y"] == pytest.approx(-0.4)
+    assert module.target["z"] == pytest.approx(-1.5)
+
+
 def test_space_key_sends_nav_takeoff_once_and_ignores_key_repeat():
     """スペースを押し続けても NAV_TAKEOFF は 1 回だけ（送信済みフラグ）。"""
     module = _load_module()
