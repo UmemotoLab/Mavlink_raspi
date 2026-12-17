@@ -350,6 +350,31 @@ def test_cargo_tracking_descends_holds_ten_seconds_and_returns(intermittent):
     assert module.target["z"] == pytest.approx(-1.5)
 
 
+def test_x_cancels_ar_descent_and_allows_manual_descent():
+    clock = FakeClock()
+    module = _load_module(clock=clock)
+    comm = RecordingComm(clock)
+    module.guided_mode_active = module.vehicle_armed_confirmed = True
+    module.initial_target_set = True
+    _mark_home_ready(module)
+    module.gps_now.update(x=0.2, y=-0.3, z=-1.1)
+    module.target.update(x=0.0, y=-0.4, z=-0.6)
+    module.ar_tracking_request = (-1.5,)
+
+    _run_control_loop(module, comm, ["x", "x"])
+
+    assert module.ar_tracking_request is None
+    assert len(comm.setpoints) == 1
+    assert module.target == pytest.approx(dict(x=0.2, y=-0.3, z=-1.1))
+    assert module.target_limit_log["source"] == "camera_cancel"
+
+    module.running = True
+    _run_control_loop(module, comm, ["z"])
+    assert len(comm.setpoints) == 2
+    assert module.target["z"] == pytest.approx(-1.0)
+    assert module.target_limit_log["source"] == "keyboard"
+
+
 def test_space_key_sends_nav_takeoff_once_and_ignores_key_repeat():
     """スペースを押し続けても NAV_TAKEOFF は 1 回だけ（送信済みフラグ）。"""
     module = _load_module()

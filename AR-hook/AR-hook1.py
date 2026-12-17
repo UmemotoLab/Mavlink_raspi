@@ -3678,6 +3678,32 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
         if show_window:
             cv2.destroyAllWindows()
 # ───── キーボード操作 ─────
+def cancel_ar_tracking(comm):
+    """ARの目標更新を解除し、新鮮な位置を使って保持に切り替える。"""
+    global ar_tracking_request
+    with ar_tracking_lock:
+        if ar_tracking_request is None:
+            print("ℹ AR追従は停止しています")
+            return
+        ar_tracking_request = None
+        with io_lock:
+            current = tuple(gps_now[axis] for axis in ('x', 'y', 'z'))
+            home_down = gps_origin['z']
+            ready = initial_target_set and not takeoff_hold_active
+            fresh = (last_gps_position_s is not None and
+                     time.monotonic() - last_gps_position_s <= TAKEOFF_POSITION_MAX_AGE_S)
+        if (vehicle_armed_confirmed and fresh and all(map(math.isfinite, current))
+                and can_send_guided_setpoint(guided_mode_active, ready, home_down)):
+            goal = commit_target_command(
+                *current, source="camera_cancel", apply_rate_limit=False,
+                require_exact_altitude=True,
+            )
+            if goal is not None and send_local_target(comm, *goal, home_down) is not None:
+                print("✓ AR追従を解除し、現在位置と高度を保持します")
+                return
+        print("⚠ AR追従を解除しました。現在位置の保持指令は送信できませんでした")
+
+
 def control_loop(comm):
     global ar_tracking_request
     global running, target, initial_target_set
@@ -3714,6 +3740,7 @@ def control_loop(comm):
             TARGET_YAW_SEND_DEG))
         print("    機首を 180°（南）に固定している場合、m=北 は「後退」になります。")
         print("  Enter : 荷物への水平誘導・降下・保持・高度復帰を開始する")
+        print("  x : AR追従と自動昇降を解除し、現在位置を保持する")
         print("="*60)
         if MANUAL_RECORDING_ENABLED:
             print("CSV待機中 (r: 記録開始 / s: 停止して保存 / q: 終了)")
@@ -3721,6 +3748,8 @@ def control_loop(comm):
         while running:
             key, moved, echo = get_key(), False, None
             if key == 'q': running = False; break
+            elif key == 'x':
+                cancel_ar_tracking(comm)
             elif key in ('\r', '\n'):
                 with ar_tracking_lock:
                     if ar_tracking_request is None:
