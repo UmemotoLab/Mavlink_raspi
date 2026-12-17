@@ -264,8 +264,8 @@ def _run_main(module, argv=None, camera_choice="2"):
         state.threads.append(thread)
         return thread
 
-    def camera_tracker_recorder(comm, show_window=False, stream_enabled=False):
-        state.camera_calls.append((comm, show_window, stream_enabled))
+    def camera_tracker_recorder(comm, show_window=False, stream_enabled=False, record_enabled=False):
+        state.camera_calls.append((comm, show_window, stream_enabled, record_enabled))
         # 実装ではこのループがメインスレッドを占有するため、記録したら終了させる
         module.running = False
 
@@ -483,11 +483,12 @@ def test_main_camera_flag_enables_camera_loop():
 
 # ───── 5. カメラ有効時の回帰テスト（AR_HOOK_NO_CAMERA=0）─────
 @pytest.mark.parametrize(
-    "choice, expected_window, expected_stream",
-    [("1", True, False), ("2", False, False), ("3", False, True)],
+    "choice, expected_window, expected_stream, expected_record",
+    [("1", True, False, False), ("2", False, False, False),
+     ("3", False, True, False), ("4", False, False, True)],
 )
 def test_main_default_keeps_camera_prompt_and_tracker(
-        choice, expected_window, expected_stream):
+        choice, expected_window, expected_stream, expected_record):
     module = _load_module({"AR_HOOK_NO_CAMERA": "0"})
     state = _run_main(module, camera_choice=choice)
 
@@ -500,10 +501,11 @@ def test_main_default_keeps_camera_prompt_and_tracker(
     assert "ℹ カメラ追従: 無効" not in state.output
     # camera_tracker_loop が show_camera_window / stream_camera 付きで呼ばれる
     assert len(state.camera_calls) == 1, state.camera_calls
-    comm, show_window, stream_enabled = state.camera_calls[0]
+    comm, show_window, stream_enabled, record_enabled = state.camera_calls[0]
     assert comm is state.comm
     assert show_window is expected_window
     assert stream_enabled is expected_stream
+    assert record_enabled is expected_record
     assert state.wait_loop_calls == []
     assert state.stream_starts == (1 if expected_stream else 0)
     if expected_stream:

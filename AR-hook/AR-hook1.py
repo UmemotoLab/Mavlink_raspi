@@ -2963,7 +2963,7 @@ class CargoTracking:
         print(f"⚠ AR追従を停止: {reason}（再開は Enter）")
 
 
-def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
+def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_enabled=False):
     global running, target, gps_now, current_yaw_deg, initial_target_set, guided_mode_active
     global last_center_cam, last_rvec_cargo
     global cargo_center_world, cargo_detected, id1_detected
@@ -2990,6 +2990,8 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
         return
     picam2, cap = cameras
     video_writer = None
+    window_opened = False
+    record_video = show_window or record_enabled
     camera_matrix, distortion_coeff = load_camera_calibration(
         Path(__file__).resolve().parent / "camera_params.npz", CAMERA_WIDTH, CAMERA_HEIGHT,
     )
@@ -3610,8 +3612,8 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                 fps_window_started = now
                 fps_frame_count = 0
 
-            # Local window and/or SSH browser stream share the annotated frame.
-            if show_window or stream_enabled:
+            # 表示・配信・録画で描画済みフレームを共有する。
+            if show_window or stream_enabled or record_video:
                 hand_pose = (
                     (raw_id1_cam, id1_rvec_cam)
                     if has_id1 and raw_id1_cam is not None and id1_rvec_cam is not None
@@ -3642,22 +3644,32 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                             _camera_stream_jpeg = jpeg.tobytes()
                     last_stream_frame_time = now
 
+                if record_video:
+                    try:
+                        if video_writer is None:
+                            height, width = display.shape[:2]
+                            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+                            now_str = datetime.datetime.now(pytz.timezone("Asia/Tokyo")).strftime("%Y%m%d_%H%M%S")
+                            video_path = CSV_DIR / f"{now_str}_video.mp4"
+                            video_writer = cv2.VideoWriter(
+                                str(video_path), fourcc, float(AR_MEASUREMENT_FPS), (width, height)
+                            )
+                            if not video_writer.isOpened():
+                                raise OSError(f"動画ファイルを開けません: {video_path}")
+                            print(f"✓ ビデオ録画を開始しました: {video_path}")
+                        video_writer.write(display)
+                    except (cv2.error, OSError) as exc:
+                        print(f"⚠ ビデオ録画を停止しました ({exc})")
+                        record_video = False
+                        if video_writer is not None:
+                            video_writer.release()
+                            video_writer = None
+
                 if show_window:
-                    if video_writer is None:
-                        # ディスプレイ用にウィンドウの設定を行う
+                    if not window_opened:
                         cv2.namedWindow("AR Camera", cv2.WINDOW_NORMAL)
                         cv2.resizeWindow("AR Camera", 820, 616)
-
-                        height, width = display.shape[:2]
-                        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-                        now_str = datetime.datetime.now(pytz.timezone("Asia/Tokyo")).strftime("%Y%m%d_%H%M%S")
-                        video_path = CSV_DIR / f"{now_str}_video.mp4"
-                        video_writer = cv2.VideoWriter(
-                            str(video_path), fourcc, float(AR_MEASUREMENT_FPS), (width, height)
-                        )
-                        print(f"✓ ビデオ録画を開始しました: {video_path}")
-                    video_writer.write(display)
-
+                        window_opened = True
                     cv2.imshow("AR Camera", display)
                     if cv2.waitKey(1) & 0xFF == ord('q'):
                         running = False
@@ -3675,7 +3687,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False):
                 picam2.stop()
             except:
                 pass
-        if show_window:
+        if window_opened:
             cv2.destroyAllWindows()
 # ───── キーボード操作 ─────
 def cancel_ar_tracking(comm):
@@ -4227,15 +4239,17 @@ def main(argv=None):
             )
             show_camera_window = False
             stream_camera = False
+            record_camera = False
         else:
-            # ローカル表示またはSSHブラウザ配信を選択
+            # カメラ映像の出力方法を選択する。
             choice = input_with_timeout(
-                "カメラ映像 1:本体画面 2:なし 3:SSH先のブラウザ (デフォルト2): ",
+                "カメラ映像 1:本体画面 2:なし 3:SSH先のブラウザ 4:録画のみ (デフォルト2): ",
                 timeout=15,
                 default='2',
             )
             show_camera_window = choice.strip() == '1'
             stream_camera = choice.strip() == '3'
+            record_camera = choice.strip() == '4'
         if stream_camera:
             try:
                 stream_server = start_camera_stream_server()
@@ -4266,7 +4280,7 @@ def main(argv=None):
             _run_no_camera_wait_loop(comm)
         else:
             # カメラ追跡ループをメインスレッドで実行 (OpenCV GUI of main thread workaround)
-            camera_tracker_loop(comm, show_camera_window, stream_camera)
+            camera_tracker_loop(comm, show_camera_window, stream_camera, record_camera)
         
     except KeyboardInterrupt:
         print("\n⚠ ユーザーによる強制終了 (Ctrl+C) を検出しました。")

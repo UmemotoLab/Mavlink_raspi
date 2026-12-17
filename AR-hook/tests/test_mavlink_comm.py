@@ -622,7 +622,7 @@ def test_arhook1_uses_mavlink_comm_only():
     assert "mavutil" not in names, "AR-hook1.py が mavutil を直接使っています"
     assert "MavlinkComm" in names, "AR-hook1.py が MavlinkComm を使っていません"
     assert "def monitor_vehicle(comm)" in source
-    assert "def camera_tracker_loop(comm, show_window=False, stream_enabled=False)" in source
+    assert "def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_enabled=False)" in source
     assert "def control_loop(comm)" in source
     assert "comm.stop()" in source, "停止要求（comm.stop()）がありません"
     assert "comm.start()" in source, "受信スレッドの開始（comm.start()）がありません"
