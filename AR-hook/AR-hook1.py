@@ -2728,7 +2728,7 @@ class CargoTracking:
         self.dwell_since = None
         self.returning = False
 
-    def update(self, comm, cargo_ned, suppressed=False):
+    def update(self, comm, cargo_ned, suppressed=False, hook_goal=None):
         with ar_tracking_lock:
             if self.request is not ar_tracking_request:
                 self.__init__()
@@ -2749,6 +2749,10 @@ class CargoTracking:
                     or not position_fresh or not all(map(math.isfinite, current))):
                 self.stop("飛行状態または位置データが追従条件を満たしていません")
                 return
+            follow_hook = self.request[-1] == "hook"
+            detection_name = "荷物とフックの両方" if follow_hook else "荷物"
+            if follow_hook:
+                cargo_ned = hook_goal
             detected = cargo_ned is not None and all(map(math.isfinite, cargo_ned))
             if self.last_detection_at is None:
                 self.last_detection_at = now
@@ -2764,7 +2768,7 @@ class CargoTracking:
                 self.stop("保持高度を維持できる範囲を外れました")
                 return
             if now - self.last_detection_at >= AR_CARGO_LOSS_TIMEOUT_S:
-                self.stop("荷物を10秒間連続で検出できませんでした")
+                self.stop(f"{detection_name}を10秒間連続で検出できませんでした")
                 return
 
             if detected:
@@ -2783,7 +2787,7 @@ class CargoTracking:
                 self.candidate = None
                 if self.send_goal(comm, current[:2], home_down, "camera_hold") is not None:
                     self.holding = True
-                    print("ℹ 荷物を見失ったため水平位置を保持します（再検出待ち）")
+                    print(f"ℹ {detection_name}の検出が途切れたため水平位置を保持します（再検出待ち）")
                 return
 
             if not detected:
@@ -2799,7 +2803,8 @@ class CargoTracking:
                 return
 
             self.last_valid_at = now
-            if self.check_horizontal_arrival(comm, cargo_ned, current, home_down, now):
+            if not follow_hook and self.check_horizontal_arrival(
+                    comm, cargo_ned, current, home_down, now):
                 return
             limited, _ = clamp_target_deviation(
                 (*xy, down), current, TARGET_MAX_OFFSET_M,
@@ -2817,7 +2822,7 @@ class CargoTracking:
                 self.last_goal, self.last_sent_at = goal[:2], now
                 if self.holding:
                     self.holding = False
-                    print("✓ 荷物の再検出が安定したため、AR追従を再開しました")
+                    print(f"✓ {detection_name}の再検出が安定したため、AR追従を再開しました")
 
     @staticmethod
     def position_is_stable(comm, current, goal):
@@ -3002,6 +3007,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
             ar_cargo_ned = None
             ar_target_ned = None
             tracking_cargo_ned = None
+            tracking_hook_goal = None
             ar_hand_camera = None
             ret, img, frame_timestamp_s, warned_missing_sensor_timestamp = read_camera_frame(
                 picam2, cap, warned_missing_sensor_timestamp,
@@ -3419,9 +3425,28 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
 
                         if not used_last_center:
                             tracking_cargo_ned = ar_cargo_ned
+                            if has_id1:
+                                if coord_source == "Motive-Camera":
+                                    rotation = frame_camera_pose[0]
+                                elif coord_source == "IMU-Fallback":
+                                    rotation = _camera_to_ned_rotation_from_euler(
+                                        drone_roll, drone_pitch, drone_yaw
+                                    )
+                                else:
+                                    rotation = _camera_to_ned_rotation_from_euler(
+                                        ap_roll, ap_pitch, ap_yaw
+                                    )
+                                # Relative vectors rotate without the camera-origin offset.
+                                delta_ned = rotation @ tvec_error
+                                tracking_hook_goal = (
+                                    drone_gps['x'] + float(delta_ned[0]),
+                                    drone_gps['y'] + float(delta_ned[1]),
+                                    cargo_z,
+                                )
                             request = ar_tracking_request
                             if request is not None:
-                                ar_target_ned = (cargo_x, cargo_y, request[0])
+                                preview = tracking_hook_goal if request[-1] == "hook" else ar_cargo_ned
+                                ar_target_ned = (*preview[:2], request[0]) if preview is not None else None
 
                 else:
                     # 荷物が検出されていない場合
@@ -3451,7 +3476,9 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
                     hand_cam_raw = [float('nan'), float('nan'), float('nan')]
                     motive_cargo_cam = [float('nan'), float('nan'), float('nan')]
                     motive_hand_cam = [float('nan'), float('nan'), float('nan')]
-            cargo_tracking.update(comm, tracking_cargo_ned, auto_start_suppress)
+            cargo_tracking.update(
+                comm, tracking_cargo_ned, auto_start_suppress, hook_goal=tracking_hook_goal
+            )
             now = time.monotonic()
             if now - last_print_time >= 1.0:
                 measured_fps = fps_frame_count / max(now - fps_window_started, 1e-6)
@@ -3712,6 +3739,7 @@ def control_loop(comm):
             TARGET_YAW_SEND_DEG))
         print("    機首を 180°（南）に固定している場合、m=北 は「後退」になります。")
         print("  Enter : 荷物への水平誘導・降下・保持・高度復帰を開始する")
+        print("  f : 荷物とフックが同時に見えるとき、フック先端を荷物中心へ水平誘導する")
         print("  x : AR追従と自動昇降を解除し、現在位置を保持する")
         print("="*60)
         if MANUAL_RECORDING_ENABLED:
@@ -3722,7 +3750,7 @@ def control_loop(comm):
             if key == 'q': running = False; break
             elif key == 'x':
                 cancel_ar_tracking(comm)
-            elif key in ('\r', '\n'):
+            elif key in ('\r', '\n', 'f'):
                 with ar_tracking_lock:
                     if ar_tracking_request is None:
                         with io_lock:
@@ -3731,10 +3759,14 @@ def control_loop(comm):
                             home_down = gps_origin['z']
                         if (vehicle_armed_confirmed and math.isfinite(down)
                                 and can_send_guided_setpoint(guided_mode_active, ready, home_down)):
-                            ar_tracking_request = (down,)
-                            print(f"✓ AR追従を有効化: 荷物位置の安定待ち（保持 D={down:.3f} m）")
+                            mode = "hook" if key == "f" else "cargo"
+                            ar_tracking_request = (down, mode)
+                            label = "荷物＋フック（水平のみ）" if mode == "hook" else "荷物単独"
+                            print(f"✓ AR追従を有効化: {label}の検出安定待ち（保持 D={down:.3f} m）")
                         else:
-                            print("⚠ AR追従待機: GUIDEDで離陸し、水平保持が安定してから Enter を押してください")
+                            print("⚠ AR追従待機: GUIDEDで離陸し、水平保持が安定してから Enter または f を押してください")
+                    else:
+                        print("ℹ AR追従中です。x で解除してからモードを選択してください")
             elif MANUAL_RECORDING_ENABLED and key == 'r':
                 start_recording()
             elif MANUAL_RECORDING_ENABLED and key == 's':
