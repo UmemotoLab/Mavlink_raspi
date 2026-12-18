@@ -14,13 +14,13 @@ def draw_marker_poses(
     """カメラ画像を複製し、オフセット適用前のマーカー姿勢を描画する。"""
     corners, ids, detected_ids = detections
     camera_matrix, distortion_coeff = calibration
-    marker_size, square_side = marker_dimensions
+    marker_size, square_side, cargo_marker_ids = marker_dimensions
     half_side = square_side / 2
     display = img.copy()
     if ids is not None:
         display = aruco.drawDetectedMarkers(display, corners, ids)
 
-        # ID1の検出姿勢（オフセット適用前）を軸で表示する。
+        # Hookの検出姿勢（オフセット適用前）を軸で表示する。
         if hand_pose is not None:
             raw_id1_cam, id1_rvec_cam = hand_pose
             try:
@@ -63,8 +63,8 @@ def draw_marker_poses(
                 except AttributeError:
                     pass
 
-            # 3. ID2-5がすべて検出されている場合、15cm四方の枠を描画
-            if all(mid in detected_ids for mid in (2, 3, 4, 5)):
+            # 3. 荷物マーカー4枚がすべて検出されている場合、15cm四方の枠を描画
+            if all(mid in detected_ids for mid in cargo_marker_ids):
                 square_pts_3d = np.array([
                     [-half_side,  half_side, 0.0],
                     [ half_side,  half_side, 0.0],
@@ -79,13 +79,13 @@ def draw_marker_poses(
                 cv2.putText(display, "15cm Cargo Frame", (pts_2d[0][0], pts_2d[0][1] - 10),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1, cv2.LINE_AA)
 
-            # 4. 画面上にID1の相対位置を表示
+            # 4. 画面上にHookの相対位置を表示
             if hand_pose is not None:
                 dist_x, dist_y, dist_z = hand_distance
-                text_str = f"ID1 Rel to Center: X:{dist_x:.3f} Y:{dist_y:.3f} Z:{dist_z:.3f}"
+                text_str = f"Hook Rel to Center: X:{dist_x:.3f} Y:{dist_y:.3f} Z:{dist_z:.3f}"
                 cv2.putText(display, text_str, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
             else:
-                cv2.putText(display, "ID1 Rel to Center: N/A (ID1 invisible)", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, lineType=cv2.LINE_AA)
+                cv2.putText(display, "Hook Rel to Center: N/A (Hook invisible)", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, lineType=cv2.LINE_AA)
     return display
 
 

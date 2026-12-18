@@ -344,9 +344,15 @@ GPS_INPUT_ENABLED, GPS_INPUT_SOURCE = _env_flag_param(
 # 供給部の実体（main() で生成・起動。Motive 受信スレッドはこの変数を参照する）
 gps_input_supplier = None
 # ───── ArUco・カメラ追跡設定 ─────
-MARKER_SIZE = 0.04  # マーカーの一辺の長さ（メートル、4cm）
-ID_CENTER_MARKER = 1  # 正方形の中心に配置されるマーカーID（ID 1）
-SQUARE_MARKER_IDS = [2, 3, 4, 5]  # 正方形4頂点のマーカーID（ID2〜ID5）
+CARGO_MARKER_SIZE = 0.040
+CARGO_MARKER_IDS = (1, 2, 3, 4)
+CARGO_MARKER_PITCH = 0.150
+HOOK_MARKER_SIZE = 0.025
+HOOK_MARKER_IDS = (5, 6, 7, 8)
+HOOK_MARKER_PITCH = 0.040
+# Plate center to hook tip in the plate frame, in meters.
+# X points right, Y up, and Z out of the printed face.
+HOOK_TIP_OFFSET_M = (0.0, 0.0, 0.0)
 # ───── カメラ Motive rigid body 設定 ─────
 DRONE_RIGID_BODY_ID = 1
 HAND_RIGID_BODY_ID = 2
@@ -378,14 +384,6 @@ TARGET_YAW_SEND_DEG = TARGET_YAW_DEG + CAMERA_MOUNT_YAW_OFFSET_DEG
 # Camera optical origin relative to the selected pose/GPS reference, expressed
 # in the OpenCV camera frame (meters). camera_extrinsics.json can override it.
 CAMERA_OPTICAL_OFFSET = np.array([0.0, 0.0, 0.0], dtype=np.float32)
-SQUARE_SIDE = 0.15  # 正方形の一辺長（メートル）
-HALF_SIDE = SQUARE_SIDE / 2
-MARKER_CENTER_OFFSETS = {
-    2: np.array([ +HALF_SIDE, +HALF_SIDE, 0.0], dtype=np.float32),  # 右上
-    3: np.array([ -HALF_SIDE, +HALF_SIDE, 0.0], dtype=np.float32),  # 左上
-    4: np.array([ -HALF_SIDE, -HALF_SIDE, 0.0], dtype=np.float32),  # 左下
-    5: np.array([ +HALF_SIDE, -HALF_SIDE, 0.0], dtype=np.float32),  # 右下
-}
 # ───── カメラ座標系オフセット設定 ─────
 # verify_displacement.py から算出された誤差 (Motive - AR生値) を設定します
 # 補正後座標 = 回転オフセット @ 生の検出座標 + 並進オフセット
@@ -1924,45 +1922,6 @@ def camera_to_world_xyz(tvec, roll_rad, pitch_rad, yaw_rad, gps_drone):
     
     return target_x, target_y, target_z
 # ───── ポーズ推定関数 ─────
-def my_estimatePoseSingleMarkers(corners, marker_size, camera_matrix, distortion_coeff):
-    marker_points = np.array([
-        [-marker_size / 2,  marker_size / 2, 0],
-        [ marker_size / 2,  marker_size / 2, 0],
-        [ marker_size / 2, -marker_size / 2, 0],
-        [-marker_size / 2, -marker_size / 2, 0]
-    ], dtype=np.float32)
-    rvecs = []
-    tvecs = []
-    for c in corners:
-        c = np.array(c, dtype=np.float32).reshape(4, 2)
-        success, rvec, tvec = cv2.solvePnP(
-            marker_points,
-            c,
-            camera_matrix,
-            distortion_coeff,
-            flags=cv2.SOLVEPNP_ITERATIVE
-        )
-        rvecs.append(rvec)
-        tvecs.append(tvec)
-    return rvecs, tvecs
-
-def estimate_square_pose_from_marker(corner, marker_id, marker_size, camera_matrix, distortion_coeff):
-    rvecs, tvecs = my_estimatePoseSingleMarkers([corner], marker_size, camera_matrix, distortion_coeff)
-    rvec = rvecs[0].reshape(3)
-    tvec = tvecs[0].reshape(3)
-    offset = MARKER_CENTER_OFFSETS.get(marker_id)
-    if offset is None:
-        return tvec, rvec
-    R, _ = cv2.Rodrigues(rvec)
-    return tvec + R.dot(offset), rvec
-
-
-def estimate_square_center_from_marker(corner, marker_id, marker_size, camera_matrix, distortion_coeff):
-    center, _ = estimate_square_pose_from_marker(
-        corner, marker_id, marker_size, camera_matrix, distortion_coeff
-    )
-    return center
-
 def aruco_create_detector_params(aruco_module=None):
     return _create_detector_params(aruco if aruco_module is None else aruco_module)
 
@@ -2624,8 +2583,7 @@ def _run_no_camera_wait_loop(comm=None):
 def match_camera_pose(detected_ids, frame_timestamp_s, last_camera_pose_match_warning):
     """検出フレームに対応するカメラの NED 姿勢を求める。"""
     needs_world_pose = any(
-        marker_id == ID_CENTER_MARKER
-        or marker_id in SQUARE_MARKER_IDS
+        marker_id in HOOK_MARKER_IDS or marker_id in CARGO_MARKER_IDS
         for marker_id in detected_ids
     )
     frame_camera_pose = None
@@ -2702,53 +2660,53 @@ def match_camera_pose(detected_ids, frame_timestamp_s, last_camera_pose_match_wa
     return frame_camera_pose, last_camera_pose_match_warning
 
 
-def estimate_detected_marker_poses(corners, detected_ids, camera_matrix, distortion_coeff):
-    """同じフレームの ID1 と荷物マーカーのカメラ座標姿勢を推定する。"""
-    id1_cam = id1_rvec_cam = cargo_pose = None
+def estimate_marker_board_pose(detections, marker_ids, marker_size, pitch,
+                               camera_matrix, distortion_coeff):
+    """Estimate the board-center pose from all its visible marker corners."""
+    half_size = marker_size / 2
+    half_pitch = pitch / 2
+    marker_corners = np.array([
+        [-half_size, half_size, 0.0],
+        [half_size, half_size, 0.0],
+        [half_size, -half_size, 0.0],
+        [-half_size, -half_size, 0.0],
+    ], dtype=np.float32)
+    centers = (
+        (half_pitch, half_pitch, 0.0),
+        (-half_pitch, half_pitch, 0.0),
+        (-half_pitch, -half_pitch, 0.0),
+        (half_pitch, -half_pitch, 0.0),
+    )
     obj_points = []
     img_points = []
-    # ids の参照は aruco_ids_to_list() に集約する。
-    # 旧実装は 2 次元前提の添字参照だったため、OpenCV 5.x の
-    # (N,) 形状で IndexError になった（SITL_RESULT.md 10 章 実行 2）。
-    # detected_ids には従来どおり append するため、反復はコピーで行う。
-    for marker_id, corner in zip(list(detected_ids), corners):
-        detected_ids.append(marker_id)
-        # ID2-5: 荷物の頂点として中心を推定
-        if marker_id in MARKER_CENTER_OFFSETS:
-            O_id = MARKER_CENTER_OFFSETS[marker_id]
-            # 各マーカーの4頂点の3D座標（荷物座標系）
-            corners_3d = np.array([
-                [O_id[0] - MARKER_SIZE / 2, O_id[1] + MARKER_SIZE / 2, 0.0],
-                [O_id[0] + MARKER_SIZE / 2, O_id[1] + MARKER_SIZE / 2, 0.0],
-                [O_id[0] + MARKER_SIZE / 2, O_id[1] - MARKER_SIZE / 2, 0.0],
-                [O_id[0] - MARKER_SIZE / 2, O_id[1] - MARKER_SIZE / 2, 0.0],
-            ], dtype=np.float32)
-            obj_points.append(corners_3d)
-            img_points.append(corner.reshape(4, 2))
-        # ID1: ドローン側マーカー（補正用）
-        elif marker_id == ID_CENTER_MARKER:
-            id1_cam, id1_rvec_cam = estimate_square_pose_from_marker(
-                corner,
-                marker_id,
-                MARKER_SIZE,
-                camera_matrix,
-                distortion_coeff,
-            )
+    for marker_id, center in zip(marker_ids, centers):
+        if marker_id in detections:
+            obj_points.append(marker_corners + np.asarray(center, dtype=np.float32))
+            img_points.append(detections[marker_id].reshape(4, 2))
+    if not obj_points:
+        return None
+    success, rvec, tvec = cv2.solvePnP(
+        np.vstack(obj_points), np.vstack(img_points),
+        camera_matrix, distortion_coeff, flags=cv2.SOLVEPNP_ITERATIVE,
+    )
+    if not success or not np.isfinite(rvec).all() or not np.isfinite(tvec).all():
+        return None
+    return tvec.reshape(3), rvec.reshape(3)
 
-    if len(obj_points) > 0:
-        obj_points = np.vstack(obj_points)
-        img_points = np.vstack(img_points)
-        # 全検出マーカーの頂点から荷物中心位置・姿勢をPnP推定
-        success, rvec_sol, tvec_sol = cv2.solvePnP(
-            obj_points,
-            img_points,
-            camera_matrix,
-            distortion_coeff,
-            flags=cv2.SOLVEPNP_ITERATIVE
-        )
-        if success:
-            cargo_pose = (tvec_sol.reshape(3), rvec_sol.reshape(3))
-    return id1_cam, id1_rvec_cam, cargo_pose, bool(len(obj_points))
+
+def estimate_detected_marker_poses(corners, detected_ids, camera_matrix, distortion_coeff):
+    detections = dict(zip(detected_ids, corners))
+    hook_pose = estimate_marker_board_pose(
+        detections, HOOK_MARKER_IDS, HOOK_MARKER_SIZE, HOOK_MARKER_PITCH,
+        camera_matrix, distortion_coeff,
+    )
+    cargo_pose = estimate_marker_board_pose(
+        detections, CARGO_MARKER_IDS, CARGO_MARKER_SIZE, CARGO_MARKER_PITCH,
+        camera_matrix, distortion_coeff,
+    )
+    hook_center, hook_rvec = hook_pose if hook_pose is not None else (None, None)
+    has_cargo_markers = any(marker_id in detections for marker_id in CARGO_MARKER_IDS)
+    return hook_center, hook_rvec, cargo_pose, has_cargo_markers
 
 
 class CargoTracking:
@@ -3021,7 +2979,8 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
         return
     # 起動時にどちらの API を使っているかを 1 行だけ記録する（実機の版確認用）。
     print(f"ArUco: {aruco_api_label}")
-    print("✓ マーカー追跡ループを開始します（中心ID: {}, 正方形頂点ID: {}）...".format(ID_CENTER_MARKER, SQUARE_MARKER_IDS))
+    print(f"✓ マーカー追跡開始。荷物ID {CARGO_MARKER_IDS} / フックID {HOOK_MARKER_IDS}")
+    print(f"  フックプレート中心→先端オフセット [m]: {HOOK_TIP_OFFSET_M}")
     last_print_time = time.monotonic()
     fps_window_started = last_print_time
     fps_frame_count = 0
@@ -3095,7 +3054,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
                     and last_center_cam is not None
                     and last_rvec_cargo is not None
                 ):
-                    # 頂点マーカーが見えず ID1 だけ見えている場合は直前の荷物姿勢を使う。
+                    # 頂点マーカーが見えず フックだけ見えている場合は直前の荷物姿勢を使う。
                     center_cam = last_center_cam
                     rvec_cargo = last_rvec_cargo
                     raw_rvec_cargo = rvec_cargo.copy()
@@ -3116,8 +3075,9 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
                     )
                     hand_pre_offset_position_cam = id1_cam.copy()
                     hand_pre_offset_rotation_cam = R_cam_marker.copy()
-                    id1_cam, R_cam_marker = _apply_marker_pose_offset(
-                        "hand", id1_cam, R_cam_marker
+                    # The old single-marker hand calibration uses a different origin.
+                    id1_cam = id1_cam + R_cam_marker @ np.asarray(
+                        HOOK_TIP_OFFSET_M, dtype=np.float32
                     )
                     R_front_reference = ar_marker_front_facing_reference_rotation()
                     attitude_cam = ar_marker_relative_attitude_rpy(
@@ -3371,7 +3331,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
                             center_cam, ap_roll, ap_pitch, ap_yaw, drone_gps)
                         coord_source = "ArduPilot-Mag"
 
-                    # ID1が見えていれば、中心との差分を使ってドローン目標を算出、および相対xyz座標を計算
+                    # フックが見えていれば、中心との差分を使ってドローン目標を算出、および相対xyz座標を計算
                     if has_id1:
                         # ドローン目標位置の差分ベクトル (ワールド座標補正適用後)
                         tvec_error = center_cam - id1_cam
@@ -3386,7 +3346,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
                         dist_y = -float(v_cargo[1])  # ArUco -Y -> Y軸 (上下/前後方向)
                         dist_z =  float(v_cargo[2])  # ArUco Z -> Z軸 (高さ/奥行き方向)
                     else:
-                        # ID1が見えない場合は荷物中心そのものを目標にする（ただしID1目標距離は算出しない）
+                        # フックが見えない場合は荷物中心そのものを目標にする（ただしフック相対距離は算出しない）
                         tvec_error = center_cam
 
                     # ─── ドローン誘導目標のワールド座標を算出 ───
@@ -3585,8 +3545,8 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
                 )
                 print(
                     f"[Tracker] AR={measured_fps:.1f}/{AR_MEASUREMENT_FPS}Hz "
-                    f"IDs={ids_text} ID1={'visible' if has_id1 else 'not visible'} | "
-                    f"AR ID1 RPY[deg] Cam=[{ar_cam_text}] "
+                    f"IDs={ids_text} Hook={'visible' if has_id1 else 'not visible'} | "
+                    f"AR Hook RPY[deg] Cam=[{ar_cam_text}] "
                     f"NED=[{ar_world_text}]"
                     f"{'' if has_id1 else ' (last)'} | "
                     f"AR Position[m] hand-Cam=[{ar_hand_position_text}] "
@@ -3626,7 +3586,7 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
                 )
                 display = draw_marker_poses(
                     cv2, aruco, img, (corners, ids, detected_ids),
-                    (camera_matrix, distortion_coeff), (MARKER_SIZE, SQUARE_SIDE),
+                    (camera_matrix, distortion_coeff), (HOOK_MARKER_SIZE, CARGO_MARKER_PITCH, CARGO_MARKER_IDS),
                     hand_pose, cargo_pose, (dist_x, dist_y, dist_z),
                 )
 
