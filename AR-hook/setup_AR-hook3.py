@@ -2,13 +2,13 @@
 # -*- coding: utf-8 -*-
 """AR-hook3 運用向け Pixhawk パラメータ投入スクリプト（1 コマンド・Futaba 送信機版）.
 
-AR-hook2（ELRS 版）をベースに、双葉送信機向けのハードウェア・RC 設定を
-No2/setup_futaba_5.py から抽出して置き換えた版。EKF/Observer/PID/GUIDED の
-パラメータ値は AR-hook2（現ファーム体系）の値をそのまま維持する。
+AR-hook2（ELRS 版）をベースに、双葉送信機向けの RC・受信機設定を
+No2/setup_futaba_5.py から抽出して置き換えた版。RC・受信機まわり以外の
+パラメータ（EKF/Observer/PID/GUIDED/シリアル1 等）は AR-hook2（現ファーム体系）の
+値をそのまま維持する。
 
-双葉向け設定（setup_futaba_5.py から抽出）:
+双葉向け設定（setup_futaba_5.py から抽出。RC・受信機まわりのみ）:
 
-  * SERIAL1_BAUD: 1000000 -> 921600（TELEM1 のボーレート。接続 baud も自動追従）
   * SERIAL2_PROTOCOL: 23 (ELRS) -> 2（双葉レシーバー）
   * RSSI_TYPE: 3 (ELRS) -> 0（双葉）
   * RC6_OPTION: 56（Loiter）
@@ -46,7 +46,7 @@ GUIDED 用の設定:
       m/s と WP_ACC_Z=1.5 m/s^2 が有効になる。0 のままでは WPNAV を使わない。
       （--no-guid-options を付けると 0 に戻せる）
 
-SERIAL1_BAUD=921600 / BRD_SER1_RTSCTS=2 は双葉設定（setup_futaba_5.py と同じ）。
+SERIAL1_BAUD=1000000 / BRD_SER1_RTSCTS=2 は AR-hook2 のまま（ラズパイとの通信ボーレートは変更しない）。
 
 実行方法（pymavlink が必要。AR-hook ディレクトリには uv プロジェクトが無いため、
 uv を使う場合は EKF の固定環境を --project で指定する）:
@@ -275,9 +275,9 @@ params_to_set = {
     'FS_DR_ENABLE': (0, 'AP_Int8', 'Dead Reckoning無効化'),
     'RTL_ALT_M': (0.5, 'AP_Float', 'RTL高度 [m]（旧RTL_ALT 50cm相当）'),
 
-    # === シリアル設定（双葉: UART 921600, SERIAL2=双葉レシーバー） ===
+    # === シリアル設定（SERIAL2=双葉レシーバー。SERIAL1 は AR-hook2 のまま） ===
     'SERIAL1_PROTOCOL': (2, 'AP_Int8', 'MAVLink2プロトコル'),
-    'SERIAL1_BAUD': (921600, 'AP_Int32', 'ボーレート [bps]'),
+    'SERIAL1_BAUD': (1000000, 'AP_Int32', 'ボーレート [bps]'),
     'BRD_SER1_RTSCTS': (2, 'AP_Int8', 'ハードウェアフロー制御有効'),
     'SERIAL2_PROTOCOL': (2, 'AP_Int8', '双葉レシーバー'),
 
