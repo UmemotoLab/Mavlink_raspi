@@ -37,8 +37,8 @@ ATTITUDE_Y_RANGES_DEG = {
 }
 
 TARGETS = {
-    "hand": ("Hand", 2, "hand / AR ID1 vs Motive RB2"),
-    "cargo": ("Cargo", 3, "cargo / AR ID2-5 vs Motive RB3"),
+    "hand": ("Hand", 3, "Hook / AR vs Motive RB3"),
+    "cargo": ("Cargo", 2, "Cargo / AR vs Motive RB2"),
 }
 POSITION_AXES = ("N", "E", "D")
 POSITION_COLUMNS = ("X", "Y", "Z")
@@ -379,13 +379,16 @@ def main(argv=None):
     parser.add_argument(
         "--no-show", action="store_true", help="画面表示せずPNGだけ保存する"
     )
-    parser.add_argument("--legacy-rb-layout", action="store_true", help="Use RB1/RB2 for hand/cargo in old CSVs")
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--legacy-rb-layout", action="store_true", help="Use RB1/RB2 for hand/cargo in old CSVs")
+    layout.add_argument("--previous-rb-layout", action="store_true", help="Use RB2/RB3 for hand/cargo in previous CSVs")
     args = parser.parse_args(argv)
     targets = TARGETS
-    if args.legacy_rb_layout:
+    if args.legacy_rb_layout or args.previous_rb_layout:
+        hand_id, cargo_id = (1, 2) if args.legacy_rb_layout else (2, 3)
         targets = {
-            key: (prefix, body_id - 1, title.replace(f"RB{body_id}", f"RB{body_id - 1}"))
-            for key, (prefix, body_id, title) in TARGETS.items()
+            "hand": ("Hand", hand_id, f"Hook / AR vs Motive RB{hand_id}"),
+            "cargo": ("Cargo", cargo_id, f"Cargo / AR vs Motive RB{cargo_id}"),
         }
 
     try:

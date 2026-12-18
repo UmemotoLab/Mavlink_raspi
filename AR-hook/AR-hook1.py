@@ -355,8 +355,8 @@ HOOK_MARKER_PITCH = 0.040
 HOOK_TIP_OFFSET_M = (0.0, 0.0, 0.0)
 # ───── カメラ Motive rigid body 設定 ─────
 DRONE_RIGID_BODY_ID = 1
-HAND_RIGID_BODY_ID = 2
-CARGO_RIGID_BODY_ID = 3
+CARGO_RIGID_BODY_ID = 2
+HAND_RIGID_BODY_ID = 3
 CAMERA_RIGID_BODY_ID = DRONE_RIGID_BODY_ID
 # カメラ取り付け方向の設定
 # 'front' : 前向きカメラ（テスト用）  OpenCV Z(前)=body X, X(右)=body Y, Y(下)=body Z
@@ -690,7 +690,7 @@ motive_pitch_rad = 0.0
 motive_yaw_rad = 0.0
 motive_attitude_received = False
 motive_drone_pos_received = False
-MOTIVE_RIGID_BODY_IDS = (DRONE_RIGID_BODY_ID, HAND_RIGID_BODY_ID, CARGO_RIGID_BODY_ID)
+MOTIVE_RIGID_BODY_IDS = (DRONE_RIGID_BODY_ID, CARGO_RIGID_BODY_ID, HAND_RIGID_BODY_ID)
 MOTIVE_POSE_HISTORY_SECONDS = 10.0
 MOTIVE_POSE_INTERPOLATION_MAX_GAP_S = 0.1
 MOTIVE_POSE_MATCH_WAIT_S = 0.05
@@ -3496,6 +3496,8 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
                     motive_cargo = (
                         motive_cargo_x, motive_cargo_y, motive_cargo_z
                     )
+                    motive_hook = motive_rigid_body_positions_ned[HAND_RIGID_BODY_ID]
+                    motive_hook_available = motive_rigid_body_pose_received[HAND_RIGID_BODY_ID]
                     motive_cargo_available = motive_cargo_pos_received
                     motive_drone = (
                         motive_drone_x, motive_drone_y, motive_drone_z
@@ -3582,8 +3584,9 @@ def camera_tracker_loop(comm, show_window=False, stream_enabled=False, record_en
                     f"Pixhawk {pixhawk_attitude_text} | "
                     f"Motive {motive_attitude_text} | "
                     f"Position NED[m] drone(RB1)="
-                    f"{motive_drone if motive_drone_available else 'N/A'} cargo(RB3)="
+                    f"{motive_drone if motive_drone_available else 'N/A'} cargo(RB{CARGO_RIGID_BODY_ID})="
                     f"{motive_cargo if motive_cargo_available else 'N/A'} "
+                    f"hook(RB{HAND_RIGID_BODY_ID})={motive_hook if motive_hook_available else 'N/A'} "
                     f"camera={'received' if motive_camera_available else 'N/A'}"
                 )
                 if DEBUG_YAW:

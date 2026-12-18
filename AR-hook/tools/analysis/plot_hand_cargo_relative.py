@@ -123,7 +123,7 @@ def _interpolate_motive(rows, rigid_body_id, query_times, max_gap_s):
     return output
 
 
-def _load_no_offset_relative_tracks(path, max_gap_s, rigid_body_ids=(2, 3)):
+def _load_no_offset_relative_tracks(path, max_gap_s, rigid_body_ids=(3, 2)):
     """Load AR NED positions logged before camera/marker position offsets."""
     rows, fields = _read_rows(path)
     required = {
@@ -207,7 +207,7 @@ def _interpolate_vectors(source_times, source_values, query_times, max_gap_s):
     return output
 
 
-def _plot_two_csv_delta(csv1, csv2, max_gap_s, no_show, rigid_body_ids=(2, 3)):
+def _plot_two_csv_delta(csv1, csv2, max_gap_s, no_show, rigid_body_ids=(3, 2)):
     """Plot CSV2-CSV1 changes before camera/marker position offsets."""
     time1, ar1, motive1 = _load_no_offset_relative_tracks(csv1, max_gap_s, rigid_body_ids)
     time2, ar2, motive2 = _load_no_offset_relative_tracks(csv2, max_gap_s, rigid_body_ids)
@@ -324,9 +324,15 @@ def main():
         help=f"Motive補間を許可する最大サンプル間隔（秒、既定{MAX_MOTIVE_GAP_S}）",
     )
     parser.add_argument("--no-show", action="store_true", help="画面表示せずPNGのみ保存")
-    parser.add_argument("--legacy-rb-layout", action="store_true", help="Use RB1/RB2 for hand/cargo in old CSVs")
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--legacy-rb-layout", action="store_true", help="Use RB1/RB2 for hand/cargo in old CSVs")
+    layout.add_argument("--previous-rb-layout", action="store_true", help="Use RB2/RB3 for hand/cargo in previous CSVs")
     args = parser.parse_args()
-    rigid_body_ids = (1, 2) if args.legacy_rb_layout else (2, 3)
+    rigid_body_ids = (3, 2)
+    if args.legacy_rb_layout:
+        rigid_body_ids = (1, 2)
+    elif args.previous_rb_layout:
+        rigid_body_ids = (2, 3)
     if args.max_motive_gap <= 0:
         parser.error("--max-motive-gapは正の秒数を指定してください")
 
